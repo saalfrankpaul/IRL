@@ -139,6 +139,18 @@ SECTIONS
     _edata = .;        /* define a global symbol at data end */
   } >RAM_D1 AT> FLASH
 
+  /* DMA target buffers: own 2 KB region, made non-cacheable by MPU region 1
+   * (main.c USER CODE 1; the D-cache is on). NOLOAD -> main() clears it. */
+  .dma_buffer (NOLOAD) :
+  {
+    . = ALIGN(2048);
+    _sdma_buffer = .;
+    KEEP(*(.dma_buffer))
+    KEEP(*(.dma_buffer*))
+    . = ALIGN(2048);
+    _edma_buffer = .;
+  } >RAM_D1
+
   /* Uninitialized data section */
   . = ALIGN(4);
   .bss :
@@ -154,6 +166,18 @@ SECTIONS
     _ebss = .;         /* define a global symbol at bss end */
     __bss_end__ = _ebss;
   } >RAM_D1
+
+  /* DTCM: 0-wait RAM at CPU clock, not on the AXI bus, no DMA access. For
+   * the convolver's delay line. NOLOAD -> not zeroed; convInit() clears it. */
+  .dtcm_bss (NOLOAD) :
+  {
+    . = ALIGN(8);
+    _sdtcm_bss = .;
+    *(.dtcm_bss)
+    *(.dtcm_bss*)
+    . = ALIGN(8);
+    _edtcm_bss = .;
+  } >DTCMRAM
 
   /* User_heap_stack section, used to check that there is enough RAM left */
   ._user_heap_stack :

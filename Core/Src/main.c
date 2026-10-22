@@ -23,7 +23,10 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdbool.h>
+#include <string.h>
 #include "codecSetup.h"
+#include "convolver.h"
+#include "irLoader.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -33,12 +36,20 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-#define SD_TEST_FILE   "IRLTEST.BIN"
-#define SD_TEST_BLOCKS 256u            /* x 4 KB = 1 MB */
-
 /* Audio: I2S2 full duplex, 48 kHz, 24 bit right-aligned in 32-bit words, L/R interleaved */
-#define AUDIO_FRAMES   32u                     /* stereo frames per DMA half (0.67 ms) */
+#define AUDIO_FRAMES   CONV_BLOCK              /* stereo frames per DMA half (0.67 ms) */
 #define AUDIO_WORDS    (4u * AUDIO_FRAMES)     /* whole ring: 2 halves x frames x L/R */
+#define AUDIO_FS       47991u                  /* actual codec rate (PLL3, README "Clocks") */
+
+#define IR_FS          48000.0f                /* IRs are prepared for the nominal rate */
+#define CARD_SETTLE_MS 250u
+#define SW_DEBOUNCE_MS 20u
+
+/* 1: sleep between interrupts (~50 mA less). But the CPU then switches between
+ * sleep and the convolution burst at the 1.5 kHz block rate, and that supply
+ * swing couples into the analog path as an audible whine - spinning keeps the
+ * current even. */
+#define MAIN_LOOP_WFI  0
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -61,19 +72,24 @@ SD_HandleTypeDef hsd1;
 TIM_HandleTypeDef htim3;
 
 /* USER CODE BEGIN PV */
-/* SD card bring-up test: results for the debugger's Live Expressions */
-volatile uint8_t sdTestStage = 0;      /* 0 wait for card, 1 mount, 2 write, 3 read + verify, 4 OK */
-volatile FRESULT sdTestFr = FR_OK;     /* FatFs result of the failing step */
-volatile uint32_t sdWriteMs = 0;       /* 1 MB write */
-volatile uint32_t sdReadMs = 0;        /* 1 MB read */
-volatile uint32_t sdMismatch = 0;      /* bytes read back wrong */
-static uint8_t sdBuf[4096];
+/* DMA targets: own MPU non-cacheable region (.dma_buffer in the linker script,
+ * region 1 set up in USER CODE 1) - the D-cache is on. NOLOAD: cleared in main. */
+__attribute__((section(".dma_buffer"))) static uint32_t adcBuf[AUDIO_WORDS];
+__attribute__((section(".dma_buffer"))) static uint32_t dacBuf[AUDIO_WORDS];
 
-static uint32_t adcBuf[AUDIO_WORDS];
-static uint32_t dacBuf[AUDIO_WORDS];
 volatile uint8_t codecStatus = 0xFF;   /* Codec_Init(): 0 OK, else the failing step */
 volatile HAL_StatusTypeDef audioDmaStatus = HAL_ERROR;
 volatile float audioInPeak = 0.0f;     /* largest |input| so far, 1.0 = ADC full scale */
+volatile uint32_t audioCycles;         /* CPU cycles of the last audio block (DWT) */
+volatile uint32_t audioCyclesMax;      /* ... of the longest one */
+volatile uint32_t audioLoadPct;        /* audioCyclesMax relative to the block period */
+
+static float irBuf[CONV_MAX_TAPS];
+volatile uint8_t irSlot = 1;           /* 1..IR_SLOTS = card folder 01..10 */
+volatile irResult irStatus = IR_NO_FILE;
+volatile uint32_t irTaps;              /* length of the IR playing now */
+
+extern Disk_drvTypeDef disk;           /* ff_gen_drv.c */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -100,11 +116,6 @@ static void ledSet(bool r, bool g, bool b)   /* common anode: low = on */
   HAL_GPIO_WritePin(LED_blue_GPIO_Port,  LED_blue_Pin,  b ? GPIO_PIN_RESET : GPIO_PIN_SET);
 }
 
-static uint8_t sdPattern(uint32_t block, uint32_t i)
-{
-  return (uint8_t)(i + 7u * block);
-}
-
 static inline float audioFromCodec(uint32_t w)
 {
   return (float)((int32_t)(w << 8) >> 8) * (1.0f / 8388608.0f);   /* sign-extend 24 bit */
@@ -118,16 +129,24 @@ static inline uint32_t audioToCodec(float x)
   return (uint32_t)(int32_t)s & 0x00FFFFFFu;
 }
 
-/* One DMA half: passthrough of the left channel (guitar), right DAC is muted in codecSetup.c */
+/* One DMA half: left channel (guitar) through the IR, right DAC is muted in codecSetup.c */
 static void audioProcess(const uint32_t *in, uint32_t *out)
 {
-  for (uint32_t n = 0; n < 2u * AUDIO_FRAMES; n += 2u) {
-    float x = audioFromCodec(in[n]);
-    float a = x < 0.0f ? -x : x;
+  uint32_t t0 = DWT->CYCCNT;
+  float x[AUDIO_FRAMES], y[AUDIO_FRAMES];
+  for (uint32_t n = 0; n < AUDIO_FRAMES; n++) {
+    x[n] = audioFromCodec(in[2u * n]);
+    float a = x[n] < 0.0f ? -x[n] : x[n];
     if (a > audioInPeak) audioInPeak = a;
-    out[n] = audioToCodec(x);
-    out[n + 1u] = 0u;
   }
+  convProcess(x, y);
+  for (uint32_t n = 0; n < AUDIO_FRAMES; n++) {
+    out[2u * n] = audioToCodec(y[n]);
+    out[2u * n + 1u] = 0u;
+  }
+  uint32_t c = DWT->CYCCNT - t0;
+  audioCycles = c;
+  if (c > audioCyclesMax) audioCyclesMax = c;
 }
 
 void HAL_I2SEx_TxRxHalfCpltCallback(I2S_HandleTypeDef *hi2s)
@@ -142,50 +161,42 @@ void HAL_I2SEx_TxRxCpltCallback(I2S_HandleTypeDef *hi2s)
   audioProcess(&adcBuf[2u * AUDIO_FRAMES], &dacBuf[2u * AUDIO_FRAMES]);
 }
 
-/* Mount, write 1 MB, read it back and compare. Leaves IRLTEST.BIN on the card. */
-static bool sdTest(void)
+/* Slot from the card -> convolver. On failure the previous IR keeps playing. */
+static void loadSlot(uint8_t slot)
 {
-  UINT n;
-  uint32_t b, i, t;
-  FRESULT fr;
-
-  sdTestStage = 1;
-  sdTestFr = f_mount(&SDFatFS, SDPath, 1);
-  if (sdTestFr != FR_OK) return false;
-
-  sdTestStage = 2;
-  sdTestFr = f_open(&SDFile, SD_TEST_FILE, FA_CREATE_ALWAYS | FA_WRITE);
-  if (sdTestFr != FR_OK) return false;
-  t = HAL_GetTick();
-  for (b = 0; b < SD_TEST_BLOCKS && sdTestFr == FR_OK; b++) {
-    for (i = 0; i < sizeof sdBuf; i++) sdBuf[i] = sdPattern(b, i);
-    sdTestFr = f_write(&SDFile, sdBuf, sizeof sdBuf, &n);
-    if (sdTestFr == FR_OK && n != sizeof sdBuf) sdTestFr = FR_DENIED;   /* card full */
+  uint32_t len = 0;
+  ledSet(false, false, false);           /* off while loading */
+  irStatus = irLoadSlot(slot, irBuf, CONV_MAX_TAPS, &len, IR_FS);
+  if (irStatus == IR_OK) {
+    uint32_t set = 0;
+    while (convBusy(set)) set++;         /* 4 sets, at most 3 busy (playing, fading, requested) */
+    convBuild(set, irBuf, len);
+    convSelect(set);
+    irTaps = len;
+    ledSet(false, true, false);          /* green: IR loaded */
+  } else {
+    ledSet(true, true, false);           /* yellow: no usable WAV in this slot */
   }
-  fr = f_close(&SDFile);
-  sdWriteMs = HAL_GetTick() - t;
-  if (sdTestFr == FR_OK) sdTestFr = fr;
-  if (sdTestFr != FR_OK) return false;
+}
 
-  sdTestStage = 3;
-  sdTestFr = f_open(&SDFile, SD_TEST_FILE, FA_READ);
-  if (sdTestFr != FR_OK) return false;
-  sdMismatch = 0;
-  t = HAL_GetTick();
-  for (b = 0; b < SD_TEST_BLOCKS && sdTestFr == FR_OK; b++) {
-    sdTestFr = f_read(&SDFile, sdBuf, sizeof sdBuf, &n);
-    if (sdTestFr == FR_OK && n != sizeof sdBuf) sdTestFr = FR_INT_ERR;  /* file too short */
-    for (i = 0; i < n; i++) {
-      if (sdBuf[i] != sdPattern(b, i)) sdMismatch++;
-    }
+/* SW_1 = next slot, SW_2 = previous; active low (external pull-ups), on press. */
+static int8_t switchStep(uint32_t now)
+{
+  static uint8_t stable = 3u, last = 3u;
+  static uint32_t since;
+  uint8_t raw = (HAL_GPIO_ReadPin(SW_1_GPIO_Port, SW_1_Pin) == GPIO_PIN_SET ? 1u : 0u)
+              | (HAL_GPIO_ReadPin(SW_2_GPIO_Port, SW_2_Pin) == GPIO_PIN_SET ? 2u : 0u);
+  if (raw != last) {
+    last = raw;
+    since = now;
+    return 0;
   }
-  sdReadMs = HAL_GetTick() - t;
-  fr = f_close(&SDFile);
-  if (sdTestFr == FR_OK) sdTestFr = fr;
-  if (sdTestFr != FR_OK || sdMismatch != 0) return false;
-
-  sdTestStage = 4;
-  return true;
+  if (raw == stable || now - since < SW_DEBOUNCE_MS) return 0;
+  uint8_t pressed = stable & (uint8_t)~raw;
+  stable = raw;
+  if (pressed & 1u) return 1;
+  if (pressed & 2u) return -1;
+  return 0;
 }
 /* USER CODE END 0 */
 
@@ -197,7 +208,22 @@ int main(void)
 {
 
   /* USER CODE BEGIN 1 */
-
+  /* MPU region 1: the DMA buffers as normal, non-cacheable memory. Set before
+   * MPU_Config(), which keeps it (it only disables, adds region 0, enables). */
+  extern uint32_t _sdma_buffer;
+  MPU_Region_InitTypeDef mpu = {0};
+  mpu.Enable           = MPU_REGION_ENABLE;
+  mpu.Number           = MPU_REGION_NUMBER1;
+  mpu.BaseAddress      = (uint32_t)&_sdma_buffer;
+  mpu.Size             = MPU_REGION_SIZE_2KB;
+  mpu.SubRegionDisable = 0x00;
+  mpu.TypeExtField     = MPU_TEX_LEVEL1;
+  mpu.AccessPermission = MPU_REGION_FULL_ACCESS;
+  mpu.DisableExec      = MPU_INSTRUCTION_ACCESS_DISABLE;
+  mpu.IsShareable      = MPU_ACCESS_SHAREABLE;
+  mpu.IsCacheable      = MPU_ACCESS_NOT_CACHEABLE;
+  mpu.IsBufferable     = MPU_ACCESS_NOT_BUFFERABLE;
+  HAL_MPU_ConfigRegion(&mpu);
   /* USER CODE END 1 */
 
   /* MPU Configuration--------------------------------------------------------*/
@@ -209,7 +235,16 @@ int main(void)
   HAL_Init();
 
   /* USER CODE BEGIN Init */
+  /* Caches on (the convolution streams ~77 KB of IR spectra per block). The
+   * SD driver is polled (CPU copies), the only DMA targets are in .dma_buffer. */
+  SCB_EnableICache();
+  SCB_EnableDCache();
 
+  /* DWT cycle counter for audioCycles */
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+  DWT->LAR = 0xC5ACCE55u;
+  DWT->CYCCNT = 0;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
   /* USER CODE END Init */
 
   /* Configure the system clock */
@@ -232,13 +267,20 @@ int main(void)
   MX_SDMMC1_SD_Init();
   MX_FATFS_Init();
   /* USER CODE BEGIN 2 */
-  ledSet(false, false, true);            /* blue: waiting for a card */
+  ledSet(false, false, true);            /* blue: no card */
 
+  memset(adcBuf, 0, sizeof adcBuf);
+  memset(dacBuf, 0, sizeof dacBuf);
+  convInit();                            /* dry until a card IR is loaded */
   codecStatus = Codec_Init();
   if (codecStatus == 0) {
     /* Size = DMA items, here 32-bit words */
     audioDmaStatus = HAL_I2SEx_TransmitReceive_DMA(&hi2s2, (uint16_t *)dacBuf, (uint16_t *)adcBuf, AUDIO_WORDS);
   }
+
+  uint32_t cardSince = HAL_GetTick();
+  bool cardMounted = false, cardFailed = false;
+  const uint32_t cyclesPerBlock = (uint32_t)((uint64_t)SystemCoreClock * AUDIO_FRAMES / AUDIO_FS);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -255,17 +297,40 @@ int main(void)
       HAL_Delay(250);
       continue;
     }
-    if (sdTestStage == 0 && BSP_SD_IsDetected() == SD_PRESENT) {
-      HAL_Delay(250);                    /* let the contacts settle */
-      ledSet(true, true, true);          /* white: test running */
-      bool ok = sdTest();
-      f_mount(NULL, SDPath, 0);
-      if (ok)                    ledSet(false, true,  false);   /* green: OK */
-      else if (sdTestStage == 1) ledSet(true,  false, false);   /* red: mount */
-      else if (sdTestStage == 2) ledSet(true,  true,  false);   /* yellow: write */
-      else                       ledSet(true,  false, true);    /* magenta: read / verify */
-      if (!ok) sdTestStage |= 0x80;      /* failed: don't retry until reset */
+
+    uint32_t now = HAL_GetTick();
+    audioLoadPct = audioCyclesMax * 100u / cyclesPerBlock;
+
+    /* Card in/out. Removing the card keeps the IR that is playing. */
+    if (BSP_SD_IsDetected() != SD_PRESENT) {
+      if (cardMounted) {
+        f_mount(NULL, SDPath, 0);
+        disk.is_initialized[0] = 0;      /* else diskio never re-inits the next card */
+        cardMounted = false;
+      }
+      cardFailed = false;
+      cardSince = now;
+      ledSet(false, false, true);        /* blue: no card */
+    } else if (!cardMounted && !cardFailed && now - cardSince >= CARD_SETTLE_MS) {
+      if (f_mount(&SDFatFS, SDPath, 1) == FR_OK) {
+        cardMounted = true;
+        loadSlot(irSlot);
+      } else {
+        cardFailed = true;               /* retried after the card is re-inserted */
+        disk.is_initialized[0] = 0;
+        ledSet(true, false, false);      /* red: card not readable */
+      }
     }
+
+    int8_t step = switchStep(now);
+    if (step != 0 && cardMounted) {
+      irSlot = (uint8_t)(step > 0 ? (irSlot % IR_SLOTS) + 1u : (irSlot == 1u ? IR_SLOTS : irSlot - 1u));
+      loadSlot(irSlot);
+    }
+
+#if MAIN_LOOP_WFI
+    __WFI();
+#endif
   }
   /* USER CODE END 3 */
 }
