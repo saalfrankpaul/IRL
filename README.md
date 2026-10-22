@@ -10,12 +10,11 @@ access and controls in the `main()` super-loop.
 
 **Status:** the audio path (48 kHz / 24-bit), SD card and the two-stage
 convolution with full-length IRs (up to 203 ms) are tested on the hardware,
-with 16-sample audio blocks (latency ≈ 1.15 ms); CPU at 240 MHz, ~150 mA
+with 16-sample audio blocks (latency ≈ 1.2 ms, measured); CPU at 240 MHz, ~150 mA
 supply current, IR switches crossfade without a dip. Three sections (red /
 blue / green) with SEL, VOL and TILT pots, chosen by two latching
-footswitches, are tested. The CPU load was last measured with 32-sample blocks
-(27 %, ~45 % during a switch); with 16-sample blocks it is estimated at
-~40–45 % in the heaviest block and ~55–60 % during a switch, not re-measured.
+footswitches, are tested. CPU load (heaviest block): 43 % steady, 54 % during
+an IR switch (27 % / 45 % with the earlier 32-sample blocks).
 
 ---
 
@@ -74,9 +73,9 @@ mute) to the left output.
 `HAL_I2SEx_TransmitReceive_DMA`'s `Size` is the DMA item count — here 32-bit
 words (`AUDIO_WORDS`), despite the HAL comment talking about 16-bit units.
 
-**Latency** ≈ 1.15 ms: 2 × 16 frames of DMA ping-pong (0.67 ms) plus the
-CS4270's ADC/DAC filters (≈ 0.47 ms). With 32-sample blocks it measured
-1.8 ms on the scope (input pulse vs output, dry), matching 1.33 + 0.47 ms. The
+**Latency** ≈ 1.2 ms, measured on the scope (input pulse vs output, dry):
+2 × 16 frames of DMA ping-pong (0.67 ms) plus the CS4270's ADC/DAC filters
+(≈ 0.5 ms). With 32-sample blocks it measured 1.8 ms (1.33 + 0.47 ms). The
 convolution adds nothing (stage 1 works on the audio block itself). Going
 from 32 to 16 samples roughly doubles the per-block overhead and makes the
 512-point FFT blocks relatively heavier (see [Convolution](#convolution)).
@@ -160,8 +159,8 @@ different blocks (14 / 15) so a switch doesn't put both into one block.
   output and input snapshot.
 * The blocks with a 512-point FFT (0) or inverse FFT (14, 15; ~20 k cycles
   each) get no stage-2 partitions. With 32-sample blocks this made all blocks
-  cost about the same; with 16-sample blocks the FFT blocks are the heaviest
-  (est. ~33 k of 80 k cycles vs ~24 k for the multiply-add blocks).
+  cost about the same; with 16-sample blocks the FFT blocks are the heaviest.
+  Measured: 43 % of the 80 k-cycle block steady, 54 % during a switch.
 * The FFT tables (`fftTablesToDtcm()`) and each lane's stage-1 spectra
   (`laneStart()`) are copied to DTCM. Measured, this made little difference —
   the multiply-add loop is not memory-bound: ~15 cycles per complex
