@@ -50,6 +50,29 @@
  * swing couples into the analog path as an audible whine - spinning keeps the
  * current even. */
 #define MAIN_LOOP_WFI  0
+
+/* Controls: three sections, one per LED colour (README "Controls") */
+#define SEC_RED        0u
+#define SEC_BLUE       1u
+#define SEC_GREEN      2u
+#define SECTIONS       3u
+#define POTS           9u                      /* ADC1 ranks: SEL red/blue/green, then VOL, TILT per section */
+#define POT_SEL(sec)   (sec)
+#define POT_VOL(sec)   (3u + 2u * (sec))
+#define POT_TILT(sec)  (4u + 2u * (sec))       /* tilt EQ: not implemented yet */
+#define POT_SMOOTH     0.1f                    /* one-pole per ADC scan (TIM3, 400 Hz): ~25 ms */
+
+#define SEL_DETENTS    11u                     /* slots 01..10, then bypass */
+#define SEL_BYPASS     (SEL_DETENTS - 1u)
+#define SEL_NONE       0xFFu
+#define SEL_HYST       0.25f                   /* hold a detent until 1/4 of the gap past the midpoint */
+#define SEL_SETTLE_MS  150u                    /* a detent must hold this long before it loads */
+
+#define GAIN_SMOOTH    0.002f                  /* output gain, per sample: ~10 ms (VOL, mute, section) */
+#define LED_BLINK_MS   250u                    /* no card: the colour blinks */
+#define LED_CYCLE_MS   300u                    /* mute: red -> blue -> green */
+#define ERR_BLINK_MS   80u                     /* slot without a usable WAV: section colour flickers */
+#define ERR_SHOW_MS    600u
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -76,6 +99,7 @@ TIM_HandleTypeDef htim3;
  * region 1 set up in USER CODE 1) - the D-cache is on. NOLOAD: cleared in main. */
 __attribute__((section(".dma_buffer"))) static uint32_t adcBuf[AUDIO_WORDS];
 __attribute__((section(".dma_buffer"))) static uint32_t dacBuf[AUDIO_WORDS];
+__attribute__((section(".dma_buffer"))) static uint16_t potBuf[POTS];
 
 volatile uint8_t codecStatus = 0xFF;   /* Codec_Init(): 0 OK, else the failing step */
 volatile HAL_StatusTypeDef audioDmaStatus = HAL_ERROR;
@@ -84,10 +108,23 @@ volatile uint32_t audioCycles;         /* CPU cycles of the last audio block (DW
 volatile uint32_t audioCyclesMax;      /* ... of the longest one */
 volatile uint32_t audioLoadPct;        /* audioCyclesMax relative to the block period */
 
+typedef struct {
+  uint8_t sel;                         /* detent applied: 0..9 = slot 01..10, SEL_BYPASS; SEL_NONE = none yet */
+  uint8_t cand;                        /* detent the pot is on */
+  uint32_t candSince;
+  uint32_t set;                        /* convolver set with this section's IR, CONV_DRY = dry */
+} section;
+
+static section sec[SECTIONS];
+static uint8_t setSlot[CONV_SETS];     /* detent whose IR a set holds, SEL_NONE = none */
 static float irBuf[CONV_MAX_TAPS];
-volatile uint8_t irSlot = 1;           /* 1..IR_SLOTS = card folder 01..10 */
-volatile irResult irStatus = IR_NO_FILE;
-volatile uint32_t irTaps;              /* length of the IR playing now */
+volatile irResult irStatus = IR_OK;    /* result of the last load */
+
+volatile float potVal[POTS];           /* smoothed, 0..1 */
+volatile uint8_t activeSec = SEC_RED;  /* from the footswitches */
+volatile bool muted;
+static volatile float outGainTarget;   /* VOL of the active section, 0 when muted */
+static float outGain;
 
 extern Disk_drvTypeDef disk;           /* ff_gen_drv.c */
 /* USER CODE END PV */
@@ -116,6 +153,11 @@ static void ledSet(bool r, bool g, bool b)   /* common anode: low = on */
   HAL_GPIO_WritePin(LED_blue_GPIO_Port,  LED_blue_Pin,  b ? GPIO_PIN_RESET : GPIO_PIN_SET);
 }
 
+static void ledSection(uint32_t s, bool on)
+{
+  ledSet(on && s == SEC_RED, on && s == SEC_GREEN, on && s == SEC_BLUE);
+}
+
 static inline float audioFromCodec(uint32_t w)
 {
   return (float)((int32_t)(w << 8) >> 8) * (1.0f / 8388608.0f);   /* sign-extend 24 bit */
@@ -129,7 +171,8 @@ static inline uint32_t audioToCodec(float x)
   return (uint32_t)(int32_t)s & 0x00FFFFFFu;
 }
 
-/* One DMA half: left channel (guitar) through the IR, right DAC is muted in codecSetup.c */
+/* One DMA half: left channel (guitar) through the IR and the section's volume;
+ * the right DAC is muted in codecSetup.c */
 static void audioProcess(const uint32_t *in, uint32_t *out)
 {
   uint32_t t0 = DWT->CYCCNT;
@@ -140,10 +183,13 @@ static void audioProcess(const uint32_t *in, uint32_t *out)
     if (a > audioInPeak) audioInPeak = a;
   }
   convProcess(x, y);
+  float g = outGain, gt = outGainTarget;
   for (uint32_t n = 0; n < AUDIO_FRAMES; n++) {
-    out[2u * n] = audioToCodec(y[n]);
+    g += GAIN_SMOOTH * (gt - g);
+    out[2u * n] = audioToCodec(g * y[n]);
     out[2u * n + 1u] = 0u;
   }
+  outGain = g;
   uint32_t c = DWT->CYCCNT - t0;
   audioCycles = c;
   if (c > audioCyclesMax) audioCyclesMax = c;
@@ -161,42 +207,109 @@ void HAL_I2SEx_TxRxCpltCallback(I2S_HandleTypeDef *hi2s)
   audioProcess(&adcBuf[2u * AUDIO_FRAMES], &dacBuf[2u * AUDIO_FRAMES]);
 }
 
-/* Slot from the card -> convolver. On failure the previous IR keeps playing. */
-static void loadSlot(uint8_t slot)
+/* End of an ADC scan (TIM3, 400 Hz): smooth all pots. */
+void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
 {
-  uint32_t len = 0;
-  ledSet(false, false, false);           /* off while loading */
-  irStatus = irLoadSlot(slot, irBuf, CONV_MAX_TAPS, &len, IR_FS);
-  if (irStatus == IR_OK) {
-    uint32_t set = 0;
-    while (convBusy(set)) set++;         /* 4 sets, at most 3 busy (playing, fading, requested) */
-    convBuild(set, irBuf, len);
-    convSelect(set);
-    irTaps = len;
-    ledSet(false, true, false);          /* green: IR loaded */
-  } else {
-    ledSet(true, true, false);           /* yellow: no usable WAV in this slot */
+  if (hadc->Instance != ADC1) return;
+  for (uint32_t i = 0; i < POTS; i++) {
+    float v = (float)potBuf[i] * (1.0f / 4095.0f);
+    potVal[i] += POT_SMOOTH * (v - potVal[i]);
   }
 }
 
-/* SW_1 = next slot, SW_2 = previous; active low (external pull-ups), on press. */
-static int8_t switchStep(uint32_t now)
+/* VOL pot -> gain: square law, unity at noon, +12 dB at full. */
+static float volGain(float v)
 {
-  static uint8_t stable = 3u, last = 3u;
+  return 4.0f * v * v;
+}
+
+/* Pot value (potVal, 0..1) at each SEL detent, measured on SEL_red. Not
+ * evenly spaced: the two detents at each end are only ~0.04 apart. */
+static const float selCenter[SEL_DETENTS] = {
+  0.000f, 0.036f, 0.145f, 0.252f, 0.370f, 0.501f, 0.632f, 0.749f, 0.856f, 0.962f, 1.000f
+};
+
+/* SEL pot -> detent 0..10: the nearest centre, but the current detent holds
+ * until the pot is SEL_HYST of the gap past the midpoint to its neighbour. */
+static uint8_t selDetent(float v, uint8_t cur)
+{
+  if (cur != SEL_NONE) {
+    float lo = -1.0f, hi = 2.0f;
+    if (cur > 0u) {
+      float gap = selCenter[cur] - selCenter[cur - 1u];
+      lo = selCenter[cur] - (0.5f + SEL_HYST) * gap;
+    }
+    if (cur < SEL_BYPASS) {
+      float gap = selCenter[cur + 1u] - selCenter[cur];
+      hi = selCenter[cur] + (0.5f + SEL_HYST) * gap;
+    }
+    if (v > lo && v < hi) return cur;
+  }
+  uint8_t d = 0;
+  for (uint8_t i = 1; i < SEL_DETENTS; i++) {
+    float e = v - selCenter[i], ed = v - selCenter[d];
+    if (e * e < ed * ed) d = i;
+  }
+  return d;
+}
+
+/* Convolver set no section uses and the convolver isn't playing, or -1. */
+static int32_t freeSet(void)
+{
+  for (uint32_t t = 0; t < CONV_SETS; t++) {
+    bool used = convBusy(t);
+    for (uint32_t i = 0; i < SECTIONS; i++) {
+      if (sec[i].set == t) used = true;
+    }
+    if (!used) return (int32_t)t;
+  }
+  return -1;
+}
+
+/* Give section s the IR of detent d. False if the slot has no usable WAV;
+ * the section then keeps its previous IR. */
+static bool sectionLoad(uint32_t s, uint8_t d)
+{
+  if (d == SEL_BYPASS) {
+    sec[s].set = CONV_DRY;
+    return true;
+  }
+  for (uint32_t t = 0; t < CONV_SETS; t++) {           /* already in RAM (another section, or earlier) */
+    if (setSlot[t] == d) {
+      sec[s].set = t;
+      return true;
+    }
+  }
+  uint32_t len = 0;
+  irStatus = irLoadSlot((uint8_t)(d + 1u), irBuf, CONV_MAX_TAPS, &len, IR_FS);
+  if (irStatus != IR_OK) return false;
+  int32_t t;
+  uint32_t t0 = HAL_GetTick();
+  while ((t = freeSet()) < 0) {                        /* the spare is still fading out (~21 ms) */
+    if (HAL_GetTick() - t0 > 100u) return false;
+  }
+  setSlot[t] = SEL_NONE;
+  convBuild((uint32_t)t, irBuf, len);
+  setSlot[t] = d;
+  sec[s].set = (uint32_t)t;
+  return true;
+}
+
+/* Latching footswitches to GND (external pull-ups): bit 0 = SW_1, bit 1 = SW_2 closed. */
+static uint8_t footswitches(uint32_t now)
+{
+  static uint8_t stable = 0xFFu, last;
   static uint32_t since;
-  uint8_t raw = (HAL_GPIO_ReadPin(SW_1_GPIO_Port, SW_1_Pin) == GPIO_PIN_SET ? 1u : 0u)
-              | (HAL_GPIO_ReadPin(SW_2_GPIO_Port, SW_2_Pin) == GPIO_PIN_SET ? 2u : 0u);
+  uint8_t raw = (HAL_GPIO_ReadPin(SW_1_GPIO_Port, SW_1_Pin) == GPIO_PIN_RESET ? 1u : 0u)
+              | (HAL_GPIO_ReadPin(SW_2_GPIO_Port, SW_2_Pin) == GPIO_PIN_RESET ? 2u : 0u);
+  if (stable == 0xFFu) stable = last = raw;            /* first call: take as is */
   if (raw != last) {
     last = raw;
     since = now;
-    return 0;
+  } else if (raw != stable && now - since >= SW_DEBOUNCE_MS) {
+    stable = raw;
   }
-  if (raw == stable || now - since < SW_DEBOUNCE_MS) return 0;
-  uint8_t pressed = stable & (uint8_t)~raw;
-  stable = raw;
-  if (pressed & 1u) return 1;
-  if (pressed & 2u) return -1;
-  return 0;
+  return stable;
 }
 /* USER CODE END 0 */
 
@@ -267,11 +380,22 @@ int main(void)
   MX_SDMMC1_SD_Init();
   MX_FATFS_Init();
   /* USER CODE BEGIN 2 */
-  ledSet(false, false, true);            /* blue: no card */
+  ledSet(false, false, false);
 
   memset(adcBuf, 0, sizeof adcBuf);
   memset(dacBuf, 0, sizeof dacBuf);
-  convInit();                            /* dry until a card IR is loaded */
+  memset(potBuf, 0, sizeof potBuf);
+  for (uint32_t i = 0; i < SECTIONS; i++) {
+    sec[i].sel = sec[i].cand = SEL_NONE;
+    sec[i].set = CONV_DRY;
+  }
+  memset(setSlot, SEL_NONE, sizeof setSlot);
+  convInit();                            /* dry until card IRs are loaded */
+
+  HAL_ADCEx_Calibration_Start(&hadc1, ADC_CALIB_OFFSET, ADC_SINGLE_ENDED);
+  HAL_ADC_Start_DMA(&hadc1, (uint32_t *)potBuf, POTS);
+  HAL_TIM_Base_Start(&htim3);            /* TRGO starts each ADC scan */
+
   codecStatus = Codec_Init();
   if (codecStatus == 0) {
     /* Size = DMA items, here 32-bit words */
@@ -280,6 +404,7 @@ int main(void)
 
   uint32_t cardSince = HAL_GetTick();
   bool cardMounted = false, cardFailed = false;
+  uint32_t errUntil = 0, errSec = 0;
   const uint32_t cyclesPerBlock = (uint32_t)((uint64_t)SystemCoreClock * AUDIO_FRAMES / AUDIO_FS);
   /* USER CODE END 2 */
 
@@ -301,7 +426,7 @@ int main(void)
     uint32_t now = HAL_GetTick();
     audioLoadPct = audioCyclesMax * 100u / cyclesPerBlock;
 
-    /* Card in/out. Removing the card keeps the IR that is playing. */
+    /* Card in/out. Without a card nothing is loaded; the IRs in RAM keep playing. */
     if (BSP_SD_IsDetected() != SD_PRESENT) {
       if (cardMounted) {
         f_mount(NULL, SDPath, 0);
@@ -310,22 +435,52 @@ int main(void)
       }
       cardFailed = false;
       cardSince = now;
-      ledSet(false, false, true);        /* blue: no card */
     } else if (!cardMounted && !cardFailed && now - cardSince >= CARD_SETTLE_MS) {
       if (f_mount(&SDFatFS, SDPath, 1) == FR_OK) {
         cardMounted = true;
-        loadSlot(irSlot);
+        memset(setSlot, SEL_NONE, sizeof setSlot);      /* maybe another card: load all sections again */
+        for (uint32_t i = 0; i < SECTIONS; i++) sec[i].sel = SEL_NONE;
       } else {
         cardFailed = true;               /* retried after the card is re-inserted */
         disk.is_initialized[0] = 0;
-        ledSet(true, false, false);      /* red: card not readable */
       }
     }
 
-    int8_t step = switchStep(now);
-    if (step != 0 && cardMounted) {
-      irSlot = (uint8_t)(step > 0 ? (irSlot % IR_SLOTS) + 1u : (irSlot == 1u ? IR_SLOTS : irSlot - 1u));
-      loadSlot(irSlot);
+    /* Footswitches: none = red, SW_1 = blue, SW_2 = green, both = mute */
+    uint8_t fs = footswitches(now);
+    muted = fs == 3u;
+    if (fs == 0u) activeSec = SEC_RED;
+    else if (fs == 1u) activeSec = SEC_BLUE;
+    else if (fs == 2u) activeSec = SEC_GREEN;
+
+    /* SEL pots: a detent that held SEL_SETTLE_MS loads; the active section first. */
+    for (uint32_t k = 0; k < SECTIONS; k++) {
+      uint32_t i = (activeSec + k) % SECTIONS;
+      uint8_t d = selDetent(potVal[POT_SEL(i)], sec[i].cand);
+      if (d != sec[i].cand) {
+        sec[i].cand = d;
+        sec[i].candSince = now;
+      }
+      if (cardMounted && sec[i].cand != sec[i].sel && now - sec[i].candSince >= SEL_SETTLE_MS) {
+        sec[i].sel = sec[i].cand;
+        if (!sectionLoad(i, sec[i].sel)) {
+          errSec = i;
+          errUntil = HAL_GetTick() + ERR_SHOW_MS;
+        }
+        now = HAL_GetTick();
+      }
+    }
+
+    convSelect(sec[activeSec].set);      /* crossfades when it changes */
+    outGainTarget = muted ? 0.0f : volGain(potVal[POT_VOL(activeSec)]);
+
+    /* LED: the active section's colour; mute cycles red -> blue -> green;
+     * no card -> that blinks; a failed slot flickers in its section's colour. */
+    if ((int32_t)(errUntil - now) > 0) {
+      ledSection(errSec, (now / ERR_BLINK_MS) & 1u);
+    } else {
+      uint32_t colour = muted ? (now / LED_CYCLE_MS) % SECTIONS : activeSec;
+      ledSection(colour, cardMounted || ((now / LED_BLINK_MS) & 1u));
     }
 
 #if MAIN_LOOP_WFI
@@ -443,7 +598,7 @@ static void MX_ADC1_Init(void)
   */
   hadc1.Instance = ADC1;
   hadc1.Init.ClockPrescaler = ADC_CLOCK_ASYNC_DIV4;
-  hadc1.Init.Resolution = ADC_RESOLUTION_8B;
+  hadc1.Init.Resolution = ADC_RESOLUTION_12B;
   hadc1.Init.ScanConvMode = ADC_SCAN_ENABLE;
   hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
   hadc1.Init.LowPowerAutoWait = DISABLE;
@@ -472,7 +627,7 @@ static void MX_ADC1_Init(void)
 
   /** Configure Regular Channel
   */
-  sConfig.Channel = ADC_CHANNEL_7;
+  sConfig.Channel = ADC_CHANNEL_10;
   sConfig.Rank = ADC_REGULAR_RANK_1;
   sConfig.SamplingTime = ADC_SAMPLETIME_64CYCLES_5;
   sConfig.SingleDiff = ADC_SINGLE_ENDED;
@@ -486,7 +641,7 @@ static void MX_ADC1_Init(void)
 
   /** Configure Regular Channel
   */
-  sConfig.Channel = ADC_CHANNEL_19;
+  sConfig.Channel = ADC_CHANNEL_11;
   sConfig.Rank = ADC_REGULAR_RANK_2;
   if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
   {
@@ -504,7 +659,7 @@ static void MX_ADC1_Init(void)
 
   /** Configure Regular Channel
   */
-  sConfig.Channel = ADC_CHANNEL_3;
+  sConfig.Channel = ADC_CHANNEL_19;
   sConfig.Rank = ADC_REGULAR_RANK_4;
   if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
   {
@@ -513,7 +668,7 @@ static void MX_ADC1_Init(void)
 
   /** Configure Regular Channel
   */
-  sConfig.Channel = ADC_CHANNEL_4;
+  sConfig.Channel = ADC_CHANNEL_3;
   sConfig.Rank = ADC_REGULAR_RANK_5;
   if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
   {
@@ -522,7 +677,7 @@ static void MX_ADC1_Init(void)
 
   /** Configure Regular Channel
   */
-  sConfig.Channel = ADC_CHANNEL_8;
+  sConfig.Channel = ADC_CHANNEL_7;
   sConfig.Rank = ADC_REGULAR_RANK_6;
   if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
   {
@@ -531,7 +686,7 @@ static void MX_ADC1_Init(void)
 
   /** Configure Regular Channel
   */
-  sConfig.Channel = ADC_CHANNEL_9;
+  sConfig.Channel = ADC_CHANNEL_4;
   sConfig.Rank = ADC_REGULAR_RANK_7;
   if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
   {
@@ -540,7 +695,7 @@ static void MX_ADC1_Init(void)
 
   /** Configure Regular Channel
   */
-  sConfig.Channel = ADC_CHANNEL_10;
+  sConfig.Channel = ADC_CHANNEL_8;
   sConfig.Rank = ADC_REGULAR_RANK_8;
   if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
   {
@@ -549,7 +704,7 @@ static void MX_ADC1_Init(void)
 
   /** Configure Regular Channel
   */
-  sConfig.Channel = ADC_CHANNEL_11;
+  sConfig.Channel = ADC_CHANNEL_9;
   sConfig.Rank = ADC_REGULAR_RANK_9;
   if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
   {

@@ -11,9 +11,9 @@ access and controls in the `main()` super-loop.
 **Status:** the audio path (48 kHz / 24-bit), SD card and the two-stage
 convolution with full-length IRs (up to 203 ms) are tested on the hardware:
 CPU at 240 MHz, load 26 % (45 % during an IR switch), ~150 mA supply current,
-IR switches crossfade without a dip. The controls
-are still an interim test UI (SW_1 / SW_2 step through the card slots); the
-planned three-section control logic is described under [Planned](#planned).
+IR switches crossfade without a dip. Three sections (red / blue / green)
+with VOL and SEL pots, chosen by two latching footswitches, are tested; the
+TILT pots are read but the tilt EQ is not implemented yet.
 
 ---
 
@@ -25,8 +25,8 @@ planned three-section control logic is described under [Planned](#planned).
 | Audio codec | Cirrus Logic CS4270, I2S2 full-duplex DMA, **48 kHz / 24-bit**, config over I2C4 (addr `0x48`), reset on PB14 |
 | Channels | left channel processed, right DAC muted (`REG_CONFIG_SETTINGS` in `codecSetup.c`) |
 | SD card | microSD socket (Amphenol GTF4P17131HR, legacy pins only) on SDMMC1, 4-bit, 24 MHz; card detect PC13 (pull-up, low = card) |
-| Controls | 9 pots on ADC1 (DMA2_Stream0, not used yet); latching footswitches SW_1 / SW_2 on PD1 / PD0 (to GND, external pull-ups) |
-| LED | RGB, **common anode** (low = on): red PE9, green PE10, blue PE11. At 3.3 V green and blue have little headroom, so "all on" looks reddish rather than white |
+| Controls | 9 pots on ADC1 (see [Controls](#controls)); latching footswitches SW_1 / SW_2 on PD1 / PD0 (to GND, external pull-ups) |
+| LED | RGB, **common anode** (low = on): red PE9, green PE10, blue PE11. At 3.3 V green and blue have little headroom, so "all on" looks reddish rather than white — the firmware never shows white |
 | Caches | I-cache and D-cache **on**; the only DMA targets sit in an MPU non-cacheable region (see [Memory](#memory)) |
 
 ### Pins
@@ -83,7 +83,8 @@ Debugger variables:
 | `audioCycles` / `audioCyclesMax` | CPU cycles of the last / longest audio block (DWT cycle counter) |
 | `audioLoadPct` | `audioCyclesMax` relative to the block period (160 k cycles at 240 MHz) |
 | `convCyc*` | convolver profile, see [Convolution](#convolution) |
-| `irSlot`, `irStatus`, `irTaps` | slot playing, last load result (`irResult`, 0 = OK), its length |
+| `irStatus` | result of the last IR load (`irResult`, 0 = OK) |
+| `potVal[9]`, `sec[3]`, `activeSec`, `muted` | controls, see [Controls](#controls) |
 
 **I2S pin speed.** MCK (PC6) carries 12.3 MHz. At CubeMX's default *Low*
 speed it is slew-limited and the CS4270 produces idle tones (lesson from
@@ -189,7 +190,8 @@ The schedule was checked in a Python model against a direct convolution
 
 `irLoader.c`, in the main loop (polled SD reads; the audio ISR preempts it).
 
-* **File:** the first `.wav` in folder `01` … `10` (directory order). Skipped:
+* **File:** the first `.wav` in folder `01` … `10` (directory order; the
+  folder is the section's SEL detent). Skipped:
   directories, hidden/system files and names starting with `.` — macOS
   writes `._*.wav` AppleDouble files (4 KB metadata, not audio).
 * **Formats:** RIFF/WAVE, PCM 16/24/32-bit or 32-bit float, also
@@ -244,7 +246,7 @@ unbounded card-state loop — a card pulled in the middle of a read hangs.
 | Region | Contents |
 |---|---|
 | DTCM (0-wait, no DMA) — `.dtcm_bss` | convolver FDLs (4 KB + 72 KB), lanes (incl. stage-1 spectra copies), FFT tables, work buffers: ≈ 104 KB of 128 KB |
-| RAM_D1 `.dma_buffer` | `adcBuf` / `dacBuf` (I2S DMA), own 2 KB region made **non-cacheable by MPU region 1** |
+| RAM_D1 `.dma_buffer` | `adcBuf` / `dacBuf` (I2S DMA), `potBuf` (ADC DMA), own 2 KB region made **non-cacheable by MPU region 1** |
 | RAM_D1 `.bss` | 4 IR spectrum sets (311 KB), `irBuf` (38 KB), loader source buffer (75 KB), FatFs; ≈ 437 KB, plus stack/heap 8.5 KB, of 512 KB |
 
 MPU region 1 is configured in USER CODE 1, before the generated
@@ -255,37 +257,77 @@ again, so region 1 survives). Both `.dma_buffer` and `.dtcm_bss` are NOLOAD:
 
 ---
 
-## Interim controls (test UI)
+## Controls
+
+Three sections like Purgatory, one per LED colour (red / blue / green), each
+with three pots. All of it is in `main.c` (USER CODE).
+
+### Pots (ADC1)
+
+12-bit, scan of 9 ranks triggered by TIM3 TRGO (400 Hz at the 120 MHz timer
+clock), circular DMA (Half Word) into `potBuf` in the non-cacheable
+`.dma_buffer`; offset calibration before the start. `HAL_ADC_ConvCpltCallback`
+smooths each pot with a one-pole (`POT_SMOOTH`, ~25 ms) into `potVal[]`, 0…1.
+
+| Rank (index) | Pot | Pin / channel |
+|---|---|---|
+| 0 / 1 / 2 | SEL red / blue / green | PC0 / IN10, PC1 / IN11, PA4 / IN18 |
+| 3 / 4 | VOL / TILT red | PA5 / IN19, PA6 / IN3 |
+| 5 / 6 | VOL / TILT blue | PA7 / IN7, PC4 / IN4 |
+| 7 / 8 | VOL / TILT green | PC5 / IN8, PB0 / IN9 |
+
+`POT_SEL(s)`, `POT_VOL(s)`, `POT_TILT(s)` map a section to its index.
+
+* **VOL** — `volGain()`: square law `4·v²`, unity at the centre position,
+  +12 dB at full, silent at 0. Also on the bypass signal. The audio ISR
+  smooths the output gain per sample (`GAIN_SMOOTH`, ~10 ms), which also
+  fades mute and section changes.
+* **TILT** — read, not used yet.
+* **SEL** — pot with 11 detents: detents 1 … 10 = card folders `01` … `10`,
+  the 11th (fully clockwise) = bypass (`CONV_DRY`, dry signal). The detents
+  are not evenly spaced — measured on SEL_red (`selCenter[]`):
+
+  | Detent | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 |
+  |---|---|---|---|---|---|---|---|---|---|---|---|
+  | `potVal` | 0.000 | 0.036 | 0.145 | 0.252 | 0.370 | 0.501 | 0.632 | 0.749 | 0.856 | 0.962 | 1.000 |
+
+  The two detents at each end are only ~0.04 apart, so linear thresholds
+  missed them. `selDetent()` takes the nearest centre, and holds the current
+  detent until the pot is a quarter of the gap (`SEL_HYST`) past the midpoint
+  to its neighbour — the hysteresis scales with the gap. A detent must hold
+  `SEL_SETTLE_MS` (150 ms) before it loads, so turning through several
+  detents loads only the last.
+
+### Footswitches
+
+Latching, to GND (`footswitches()`, 20 ms debounce): none closed → red,
+SW_1 → blue, SW_2 → green, both → mute. Changing from blue to green passes
+through red or mute between the two stomps — accepted. A section change
+crossfades the IRs (`convSelect()`) and ramps to the section's VOL.
+
+### IR sets
+
+Each section points to a convolver set (`sec[].set`, `CONV_DRY` for bypass);
+`setSlot[]` records which detent each of the `CONV_SETS` = 4 sets holds. A
+new detent first looks for a set that already holds that slot (another
+section, or an earlier load), else loads the WAV into a set no section uses
+and the convolver isn't playing (`freeSet()`; waits up to 100 ms for a set
+that is still fading out). Sections are checked starting with the active one.
+If the slot has no usable WAV the section keeps its previous IR.
+
+**Card:** without a card (or an unreadable one) nothing loads and SEL changes
+are ignored; the IRs in RAM keep playing. When a card is mounted all sections
+load again (it may be a different card). Until then the sections play dry.
+
+### LED
 
 | | |
 |---|---|
-| LED blue | no card (the IR that was playing stays) |
-| LED off | loading |
-| LED green | IR loaded |
-| LED yellow | slot has no usable WAV (previous IR stays) |
-| LED red | card not readable (retried after re-inserting) |
-| LED red blinking | codec / audio start failed — `codecStatus` = 1 I2C error, 2 wrong chip ID, 3–8 register write failed |
-| SW_1 / SW_2 | next / previous slot (on a high → low edge, 20 ms debounce) |
-
-Until a card IR is loaded the convolver plays `CONV_DRY` (dry signal).
-
-## Planned
-
-Three sections like Purgatory, one per LED colour (red / blue / green), each
-with three pots:
-
-* **VOL_\*** — section volume (also on the bypass signal).
-* **TILT_\*** — tilt EQ (not implemented yet).
-* **SEL_\*** — pot with 11 detents: slots 01 … 10, and bypass (dry). A new
-  slot loads after the detent is stable for ~150 ms; thresholds between the
-  detents with hysteresis; ADC at 12 bits.
-
-Latching footswitches (to GND) select the section: none → red, SW_1 → blue,
-SW_2 → green, both → mute (faded). Changing from blue to green passes through
-red or mute between the two stomps — accepted. The three selected IRs stay in
-RAM (`CONV_SETS` = 3 + 1 spare for loading). LED = colour of the active
-section, white when muted, blinking red without a card (SEL changes are then
-ignored).
+| colour of the active section | normal |
+| … blinking (2 Hz) | no card / card not readable |
+| red → blue → green cycling | muted (blinking too without a card) |
+| a section's colour flickering for 0.6 s | its slot has no usable WAV |
+| red blinking fast, nothing else | codec / audio start failed — `codecStatus` = 1 I2C error, 2 wrong chip ID, 3–8 register write failed |
 
 ---
 
