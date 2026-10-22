@@ -24,6 +24,7 @@
 /* USER CODE BEGIN Includes */
 #include <stdbool.h>
 #include <string.h>
+#include <math.h>
 #include "codecSetup.h"
 #include "convolver.h"
 #include "irLoader.h"
@@ -59,7 +60,7 @@
 #define POTS           9u                      /* ADC1 ranks: SEL red/blue/green, then VOL, TILT per section */
 #define POT_SEL(sec)   (sec)
 #define POT_VOL(sec)   (3u + 2u * (sec))
-#define POT_TILT(sec)  (4u + 2u * (sec))       /* tilt EQ: not implemented yet */
+#define POT_TILT(sec)  (4u + 2u * (sec))
 #define POT_SMOOTH     0.1f                    /* one-pole per ADC scan (TIM3, 400 Hz): ~25 ms */
 
 #define SEL_DETENTS    11u                     /* slots 01..10, then bypass */
@@ -69,6 +70,13 @@
 #define SEL_SETTLE_MS  150u                    /* a detent must hold this long before it loads */
 
 #define GAIN_SMOOTH    0.002f                  /* output gain, per sample: ~10 ms (VOL, mute, section) */
+
+/* Tilt EQ (README "Controls"): first-order shelf, unity at the pivot,
+ * -t dB at low and +t dB at high frequencies, t = +-TILT_MAX_DB. */
+#define TILT_PIVOT_HZ  1000.0f
+#define TILT_MAX_DB    6.0f
+#define TILT_DEAD      0.03f                   /* flat zone around the pot's centre */
+#define TILT_SMOOTH    0.05f                   /* per audio block (1.5 kHz): ~13 ms */
 #define LED_BLINK_MS   250u                    /* no card: the colour blinks */
 #define LED_CYCLE_MS   300u                    /* mute: red -> blue -> green */
 #define ERR_BLINK_MS   80u                     /* slot without a usable WAV: section colour flickers */
@@ -125,6 +133,9 @@ volatile uint8_t activeSec = SEC_RED;  /* from the footswitches */
 volatile bool muted;
 static volatile float outGainTarget;   /* VOL of the active section, 0 when muted */
 static float outGain;
+static volatile float tiltTargetDb;    /* TILT of the active section, 0 in bypass */
+static float tiltDb, tiltX1, tiltY1;
+static float tiltWc, tiltBilinK;       /* pivot (rad/s), bilinear constant prewarped to it */
 
 extern Disk_drvTypeDef disk;           /* ff_gen_drv.c */
 /* USER CODE END PV */
@@ -183,12 +194,27 @@ static void audioProcess(const uint32_t *in, uint32_t *out)
     if (a > audioInPeak) audioInPeak = a;
   }
   convProcess(x, y);
+
+  /* Tilt: H(s) = k (s + wc/k) / (s + wc k), k = 10^(t/20) -> 1/k at DC, k at
+   * high frequencies, |H| = 1 at wc. Bilinear, coefficients once per block. */
+  tiltDb += TILT_SMOOTH * (tiltTargetDb - tiltDb);
+  float k = expf(tiltDb * 0.115129255f);               /* ln(10) / 20 */
+  float za = tiltWc / k, pb = tiltWc * k, K = tiltBilinK;
+  float inv = 1.0f / (K + pb);
+  float b0 = k * (K + za) * inv, b1 = k * (za - K) * inv, a1 = (pb - K) * inv;
+  float x1 = tiltX1, y1 = tiltY1;
+
   float g = outGain, gt = outGainTarget;
   for (uint32_t n = 0; n < AUDIO_FRAMES; n++) {
+    float t = b0 * y[n] + b1 * x1 - a1 * y1;
+    x1 = y[n];
+    y1 = t;
     g += GAIN_SMOOTH * (gt - g);
-    out[2u * n] = audioToCodec(g * y[n]);
+    out[2u * n] = audioToCodec(g * t);
     out[2u * n + 1u] = 0u;
   }
+  tiltX1 = x1;
+  tiltY1 = y1;
   outGain = g;
   uint32_t c = DWT->CYCCNT - t0;
   audioCycles = c;
@@ -221,6 +247,16 @@ void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
 static float volGain(float v)
 {
   return 4.0f * v * v;
+}
+
+/* TILT pot -> dB: -TILT_MAX_DB .. +TILT_MAX_DB, flat around the centre. */
+static float tiltFromPot(float v)
+{
+  float x = v - 0.5f;
+  if (x > TILT_DEAD) x -= TILT_DEAD;
+  else if (x < -TILT_DEAD) x += TILT_DEAD;
+  else x = 0.0f;
+  return x * (TILT_MAX_DB / (0.5f - TILT_DEAD));
 }
 
 /* Pot value (potVal, 0..1) at each SEL detent, measured on SEL_red. Not
@@ -391,6 +427,8 @@ int main(void)
   }
   memset(setSlot, SEL_NONE, sizeof setSlot);
   convInit();                            /* dry until card IRs are loaded */
+  tiltWc = 2.0f * 3.14159265f * TILT_PIVOT_HZ;
+  tiltBilinK = tiltWc / tanf(tiltWc / (2.0f * (float)AUDIO_FS));
 
   HAL_ADCEx_Calibration_Start(&hadc1, ADC_CALIB_OFFSET, ADC_SINGLE_ENDED);
   HAL_ADC_Start_DMA(&hadc1, (uint32_t *)potBuf, POTS);
@@ -473,6 +511,7 @@ int main(void)
 
     convSelect(sec[activeSec].set);      /* crossfades when it changes */
     outGainTarget = muted ? 0.0f : volGain(potVal[POT_VOL(activeSec)]);
+    tiltTargetDb = sec[activeSec].set == CONV_DRY ? 0.0f : tiltFromPot(potVal[POT_TILT(activeSec)]);
 
     /* LED: the active section's colour; mute cycles red -> blue -> green;
      * no card -> that blinks; a failed slot flickers in its section's colour. */

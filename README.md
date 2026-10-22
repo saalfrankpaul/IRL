@@ -10,10 +10,10 @@ access and controls in the `main()` super-loop.
 
 **Status:** the audio path (48 kHz / 24-bit), SD card and the two-stage
 convolution with full-length IRs (up to 203 ms) are tested on the hardware:
-CPU at 240 MHz, load 26 % (45 % during an IR switch), ~150 mA supply current,
-IR switches crossfade without a dip. Three sections (red / blue / green)
-with VOL and SEL pots, chosen by two latching footswitches, are tested; the
-TILT pots are read but the tilt EQ is not implemented yet.
+CPU at 240 MHz, load 27 % (~45 % during an IR switch), ~150 mA supply
+current, IR switches crossfade without a dip. Three sections (red / blue /
+green) with SEL, VOL and TILT pots, chosen by two latching footswitches, are
+tested.
 
 ---
 
@@ -66,7 +66,8 @@ ring is 2 × 32 × L/R 32-bit words. Samples arrive as 24 bits **right-aligned**
 in the 32-bit word (CubeMX does not expose the alignment), so
 `audioFromCodec()` sign-extends with `(int32_t)(w << 8) >> 8` and scales to
 ±1.0; `audioToCodec()` clamps and masks back to 24 bits. Per block the left
-input goes through `convProcess()` to the left output.
+input goes through `convProcess()` (IR), the tilt EQ and the output gain (VOL,
+mute) to the left output.
 
 `HAL_I2SEx_TransmitReceive_DMA`'s `Size` is the DMA item count — here 32-bit
 words (`AUDIO_WORDS`), despite the HAL comment talking about 16-bit units.
@@ -163,7 +164,7 @@ Measured at 240 MHz (cycles, block = 160 k), steady state:
 | stage 1 (`convCycS1`) | 9.6 k |
 | stage 2, per block (`convCycS2[]`) | 24.4 k for 6 partitions; 22 k for the inverse FFT |
 | whole `convProcess` (`convCycTotal[]`) | 32–37 k |
-| whole audio block incl. `main.c` conversion at -O0 (`audioCyclesMax`) | 42 k = **26 %** |
+| whole audio block incl. `main.c` conversion at -O0 (`audioCyclesMax`) | 42 k = **26 %** (27 % with the tilt EQ) |
 | second lane during a switch (`convCycB`) | 33 k → **45 %** |
 
 The first single-stage version (300 × 32-sample partitions) needed 52 % at
@@ -282,7 +283,7 @@ smooths each pot with a one-pole (`POT_SMOOTH`, ~25 ms) into `potVal[]`, 0…1.
   +12 dB at full, silent at 0. Also on the bypass signal. The audio ISR
   smooths the output gain per sample (`GAIN_SMOOTH`, ~10 ms), which also
   fades mute and section changes.
-* **TILT** — read, not used yet.
+* **TILT** — tilt EQ after the convolution, before VOL (see below).
 * **SEL** — pot with 11 detents: detents 1 … 10 = card folders `01` … `10`,
   the 11th (fully clockwise) = bypass (`CONV_DRY`, dry signal). The detents
   are not evenly spaced — measured on SEL_red (`selCenter[]`):
@@ -297,6 +298,25 @@ smooths each pot with a one-pole (`POT_SMOOTH`, ~25 ms) into `potVal[]`, 0…1.
   to its neighbour — the hysteresis scales with the gap. A detent must hold
   `SEL_SETTLE_MS` (150 ms) before it loads, so turning through several
   detents loads only the last.
+
+### Tilt EQ
+
+First-order shelf around a pivot `TILT_PIVOT_HZ` (1 kHz):
+`H(s) = k·(s + ωc/k) / (s + ωc·k)`, `k = 10^(t/20)` — gain `1/k` at DC, `k`
+at high frequencies, exactly 1 at the pivot (pole and zero sit
+symmetrically around it). Bilinear transform prewarped to the pivot
+(`tiltBilinK`). The pot gives `t` = −6 … +6 dB (`TILT_MAX_DB`), clockwise =
+brighter, with a flat zone of ±0.03 around the centre (`TILT_DEAD`).
+
+The audio ISR smooths `t` once per block (`TILT_SMOOTH`, ~13 ms) and
+recomputes the three coefficients from it (`expf` once per block), so turning
+the pot or switching sections glides. Cost < 1 % CPU. In bypass the tilt is
+off — only VOL applies to the dry signal.
+
+| t | 20 Hz | 250 Hz | 500 Hz | 1 kHz | 2 kHz | 4 kHz | 16 kHz |
+|---|---|---|---|---|---|---|---|
+| +6 dB (clockwise) | −6.0 | −5.1 | −3.3 | 0.0 | +3.3 | +5.1 | +6.0 |
+| −6 dB | +6.0 | +5.1 | +3.3 | 0.0 | −3.3 | −5.1 | −6.0 |
 
 ### Footswitches
 
