@@ -9,11 +9,13 @@ No RTOS — the audio (convolution included) runs in the I2S DMA interrupt, SD
 access and controls in the `main()` super-loop.
 
 **Status:** the audio path (48 kHz / 24-bit), SD card and the two-stage
-convolution with full-length IRs (up to 203 ms) are tested on the hardware:
-CPU at 240 MHz, load 27 % (~45 % during an IR switch), ~150 mA supply
-current, IR switches crossfade without a dip. Three sections (red / blue /
-green) with SEL, VOL and TILT pots, chosen by two latching footswitches, are
-tested.
+convolution with full-length IRs (up to 203 ms) are tested on the hardware,
+with 16-sample audio blocks (latency ≈ 1.15 ms); CPU at 240 MHz, ~150 mA
+supply current, IR switches crossfade without a dip. Three sections (red /
+blue / green) with SEL, VOL and TILT pots, chosen by two latching
+footswitches, are tested. The CPU load was last measured with 32-sample blocks
+(27 %, ~45 % during a switch); with 16-sample blocks it is estimated at
+~40–45 % in the heaviest block and ~55–60 % during a switch, not re-measured.
 
 ---
 
@@ -61,8 +63,8 @@ timing (`0x107075B0` at 60 MHz).
 
 ## Audio
 
-`AUDIO_FRAMES` = `CONV_BLOCK` = 32 stereo frames per DMA half (0.67 ms); the
-ring is 2 × 32 × L/R 32-bit words. Samples arrive as 24 bits **right-aligned**
+`AUDIO_FRAMES` = `CONV_BLOCK` = 16 stereo frames per DMA half (0.33 ms); the
+ring is 2 × 16 × L/R 32-bit words. Samples arrive as 24 bits **right-aligned**
 in the 32-bit word (CubeMX does not expose the alignment), so
 `audioFromCodec()` sign-extends with `(int32_t)(w << 8) >> 8` and scales to
 ±1.0; `audioToCodec()` clamps and masks back to 24 bits. Per block the left
@@ -72,9 +74,12 @@ mute) to the left output.
 `HAL_I2SEx_TransmitReceive_DMA`'s `Size` is the DMA item count — here 32-bit
 words (`AUDIO_WORDS`), despite the HAL comment talking about 16-bit units.
 
-**Latency** ≈ 1.8 ms: 2 × 32 frames of DMA ping-pong (1.33 ms) plus the
-CS4270's ADC/DAC filters (≈ 0.4–0.5 ms, datasheet estimate). The convolution
-adds nothing (stage 1 works on the audio block itself).
+**Latency** ≈ 1.15 ms: 2 × 16 frames of DMA ping-pong (0.67 ms) plus the
+CS4270's ADC/DAC filters (≈ 0.47 ms). With 32-sample blocks it measured
+1.8 ms on the scope (input pulse vs output, dry), matching 1.33 + 0.47 ms. The
+convolution adds nothing (stage 1 works on the audio block itself). Going
+from 32 to 16 samples roughly doubles the per-block overhead and makes the
+512-point FFT blocks relatively heavier (see [Convolution](#convolution)).
 
 Debugger variables:
 
@@ -82,7 +87,7 @@ Debugger variables:
 |---|---|
 | `audioInPeak` | largest input level since startup, 1.0 = ADC full scale |
 | `audioCycles` / `audioCyclesMax` | CPU cycles of the last / longest audio block (DWT cycle counter) |
-| `audioLoadPct` | `audioCyclesMax` relative to the block period (160 k cycles at 240 MHz) |
+| `audioLoadPct` | `audioCyclesMax` relative to the block period (80 k cycles at 240 MHz) |
 | `convCyc*` | convolver profile, see [Convolution](#convolution) |
 | `irStatus` | result of the last IR load (`irResult`, 0 = OK) |
 | `potVal[9]`, `sec[3]`, `activeSec`, `muted` | controls, see [Controls](#controls) |
@@ -92,8 +97,9 @@ speed it is slew-limited and the CS4270 produces idle tones (lesson from
 Purgatory), so all I2S pins are set to *Very High* in the `.ioc`.
 
 **Whine from the CPU load (`MAIN_LOOP_WFI`).** The audio work runs in a burst
-once per block, so the supply current swings at the 1.5 kHz block rate
-(47991 / 32) and couples into the analog path as a faint high whine — the same
+once per block, so the supply current swings at the block rate (1.5 kHz with
+32-sample blocks, now 3 kHz) and couples into the analog path as a faint
+high whine — the same
 mechanism as Purgatory's 375 Hz line. The ferrite bead between the digital and
 analog supplies does not help at kHz. Sleeping in the main loop (`__WFI()`,
 `MAIN_LOOP_WFI 1`) saved ~50 mA at 480 MHz (270 → 218 mA) but makes the swing
@@ -114,9 +120,9 @@ digital return currents out of the analog ground.
 | | Stage 1 | Stage 2 |
 |---|---|---|
 | IR taps | 0 … 511 | 512 … 9727 |
-| Partitions | 16 × 32 (`CONV_P1` × `CONV_B1`) | 36 × 256 (`CONV_P2` × `CONV_B2`) |
-| FFT | 64-point | 512-point |
-| Computed | every audio block | one 256-sample block spread over 8 audio blocks |
+| Partitions | 32 × 16 (`CONV_P1` × `CONV_B1`) | 36 × 256 (`CONV_P2` × `CONV_B2`) |
+| FFT | 32-point | 512-point |
+| Computed | every audio block | one 256-sample block spread over 16 audio blocks |
 
 Max IR length `CONV_MAX_TAPS` = 9728 taps = 203 ms at 48 kHz.
 
@@ -128,13 +134,18 @@ twice the partition length. CMSIS packs the real-FFT spectrum as `[0]` = DC,
 `[1]` = Nyquist, then re/im pairs; `macSpectra()` handles the first pair as
 two real products.
 
-**Stage-2 timing** (`bc` = audio block index mod 8): the 256 input samples of
-blocks 8j … 8j+7 are FFT'd at block 8j+8, multiplied over blocks 8j+8 … 8j+15
-(partitions per block `slotParts` = 3, 5, 5, 5, 5, 5, 5, 3 — the FFT and IFFT
-blocks do fewer), inverse-FFT'd at 8j+15 and played in blocks 8j+16 … 8j+23.
-That is 512 samples after their input — exactly where stage 2's taps start,
-so the two stages join seamlessly and the load is nearly the same in every
-block.
+**Stage-2 timing** (`bc` = audio block index mod 16): the 256 input samples
+of blocks 16j … 16j+15 are FFT'd at block 16j+16, multiplied over the next
+blocks (`slotParts` = 0, 3 × 10, 2 × 3, 0, 0 partitions per block),
+inverse-FFT'd at block 16j+30 (lane 0) or 16j+31 (lane 1) and played in
+blocks 16j+32 … 16j+47. That is 512 samples after their input — exactly where
+stage 2's taps start, so the two stages join seamlessly.
+
+Because the inverse FFT finishes before the period ends, each lane has two
+stage-2 output buffers (`out2[2]`): it writes the next period's into
+`out2[outSel ^ 1]` while `out2[outSel]` is still being played; they swap at
+each stage-2 boundary (`ready` → `warm`). The two lanes' inverse FFTs sit in
+different blocks (14 / 15) so a switch doesn't put both into one block.
 
 **Speed.** `convolver.c` is built at `-O2` also in Debug (per-file option in
 `.cproject`).
@@ -147,16 +158,18 @@ block.
   `memcpy` / `memset` (`--specs=nano.specs`) go byte by byte, ~3 cycles per
   byte — that alone was ~12 k cycles in the block that copies the stage-2
   output and input snapshot.
-* Block 0 does the 512-point FFT and block 7 the inverse (~20 k cycles each),
-  so they get no stage-2 partitions (`slotParts` = 0, 6, 6, 6, 6, 6, 6, 0) and
-  all blocks cost about the same.
+* The blocks with a 512-point FFT (0) or inverse FFT (14, 15; ~20 k cycles
+  each) get no stage-2 partitions. With 32-sample blocks this made all blocks
+  cost about the same; with 16-sample blocks the FFT blocks are the heaviest
+  (est. ~33 k of 80 k cycles vs ~24 k for the multiply-add blocks).
 * The FFT tables (`fftTablesToDtcm()`) and each lane's stage-1 spectra
   (`laneStart()`) are copied to DTCM. Measured, this made little difference —
   the multiply-add loop is not memory-bound: ~15 cycles per complex
   multiply-add both from DTCM and with the stage-2 spectra from AXI SRAM, a
   pipeline effect not yet understood (~5 would be the ideal).
 
-Measured at 240 MHz (cycles, block = 160 k), steady state:
+Measured at 240 MHz with **32-sample blocks** (cycles, block = 160 k),
+steady state:
 
 | Part | Cycles |
 |---|---|
@@ -179,12 +192,13 @@ each) plus `CONV_DRY`, a unit impulse (input unchanged). `convBuild()` (main
 loop) fills a set that is not busy (`convBusy()`); `convSelect()` requests a
 switch, the latest request wins. A switch runs a second lane: it starts at a
 stage-2 boundary, is "warm" once its first stage-2 block is done, then the two
-lanes crossfade linearly over 16 blocks (10.7 ms); at most ~21 ms in total.
+lanes crossfade linearly over 32 blocks (10.7 ms); at most ~21 ms in total.
 Both lanes share the input FDLs, so the new IR is exact at once, tail
 included. During a switch the load roughly doubles.
 
 The schedule was checked in a Python model against a direct convolution
-(exact to 1e-13, including switches to long and short IRs).
+(exact to 1e-13, including switches to long and short IRs, and switching
+back with the lanes swapped — the other inverse-FFT block).
 
 ---
 
@@ -247,7 +261,7 @@ unbounded card-state loop — a card pulled in the middle of a read hangs.
 
 | Region | Contents |
 |---|---|
-| DTCM (0-wait, no DMA) — `.dtcm_bss` | convolver FDLs (4 KB + 72 KB), lanes (incl. stage-1 spectra copies), FFT tables, work buffers: ≈ 104 KB of 128 KB |
+| DTCM (0-wait, no DMA) — `.dtcm_bss` | convolver FDLs (4 KB + 72 KB), lanes (incl. stage-1 spectra copies and double stage-2 outputs), FFT tables, work buffers: ≈ 106 KB of 128 KB |
 | RAM_D1 `.dma_buffer` | `adcBuf` / `dacBuf` (I2S DMA), `potBuf` (ADC DMA), own 2 KB region made **non-cacheable by MPU region 1** |
 | RAM_D1 `.bss` | 4 IR spectrum sets (311 KB), `irBuf` (38 KB), loader source buffer (75 KB), FatFs; ≈ 437 KB, plus stack/heap 8.5 KB, of 512 KB |
 
@@ -314,7 +328,7 @@ symmetrically around it). Bilinear transform prewarped to the pivot
 (`tiltBilinK`). The pot gives `t` = −6 … +6 dB (`TILT_MAX_DB`), clockwise =
 brighter, with a flat zone of ±0.03 around the centre (`TILT_DEAD`).
 
-The audio ISR smooths `t` once per block (`TILT_SMOOTH`, ~13 ms) and
+The audio ISR smooths `t` once per block (`TILT_SMOOTH` at 3 kHz, ~13 ms) and
 recomputes the three coefficients from it (`expf` once per block), so turning
 the pot or switching sections glides. Cost < 1 % CPU. In bypass the tilt is
 off — only VOL applies to the dry signal.
@@ -367,6 +381,6 @@ from `IRL.ioc`.
 CMSIS-DSP: headers in `Drivers/CMSIS/DSP/Include`, the prebuilt
 `Drivers/CMSIS/Lib/GCC/libarm_cortexM7lfsp_math.a` (from Purgatory); include
 path, library path and library are set in `.cproject` for Debug and Release.
-Length-specific FFT inits (`arm_rfft_64_fast_init_f32`,
+Length-specific FFT inits (`arm_rfft_32_fast_init_f32`,
 `arm_rfft_512_fast_init_f32`) keep the other twiddle tables out of flash.
 After editing `.cproject` outside the IDE, close and reopen the project.

@@ -38,7 +38,7 @@
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
 /* Audio: I2S2 full duplex, 48 kHz, 24 bit right-aligned in 32-bit words, L/R interleaved */
-#define AUDIO_FRAMES   CONV_BLOCK              /* stereo frames per DMA half (0.67 ms) */
+#define AUDIO_FRAMES   CONV_BLOCK              /* stereo frames per DMA half (0.33 ms) */
 #define AUDIO_WORDS    (4u * AUDIO_FRAMES)     /* whole ring: 2 halves x frames x L/R */
 #define AUDIO_FS       47991u                  /* actual codec rate (PLL3, README "Clocks") */
 
@@ -47,7 +47,7 @@
 #define SW_DEBOUNCE_MS 20u
 
 /* 1: sleep between interrupts (~50 mA less). But the CPU then switches between
- * sleep and the convolution burst at the 1.5 kHz block rate, and that supply
+ * sleep and the convolution burst at the audio block rate, and that supply
  * swing couples into the analog path as an audible whine - spinning keeps the
  * current even. */
 #define MAIN_LOOP_WFI  0
@@ -76,7 +76,7 @@
 #define TILT_PIVOT_HZ  1000.0f
 #define TILT_MAX_DB    6.0f
 #define TILT_DEAD      0.03f                   /* flat zone around the pot's centre */
-#define TILT_SMOOTH    0.05f                   /* per audio block (1.5 kHz): ~13 ms */
+#define TILT_SMOOTH    0.025f                  /* per audio block (3 kHz): ~13 ms */
 #define LED_BLINK_MS   250u                    /* no card: the colour blinks */
 #define LED_CYCLE_MS   300u                    /* mute: red -> blue -> green */
 #define ERR_BLINK_MS   80u                     /* slot without a usable WAV: section colour flickers */
