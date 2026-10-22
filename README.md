@@ -213,11 +213,19 @@ back with the lanes swapped — the other inverse-FFT block).
   WAVE_FORMAT_EXTENSIBLE; any channel count (channel 0 is used); 8–192 kHz.
 * **Resampling:** other rates than 48 kHz are converted by linear
   interpolation (cab IRs carry little above 20 kHz). Source buffer
-  `IR_SRC_MAX` = 19200 frames (200 ms at 96 kHz).
-* **Shaping:** longer IRs are cut at `CONV_MAX_TAPS`; the end is faded out
-  with a half cosine (up to 10 ms, at most 1/8 of the IR); then the IR is
-  normalised to `sqrt(Σh²)` = `IR_LEVEL` (0.5, white-noise gain −6 dB) so
-  different IRs play at a similar level.
+  `IR_SRC_MAX` = 19200 frames: 200 ms at 96 kHz, but only **100 ms at
+  192 kHz** — longer 192 kHz files are cut there (rare; a bigger buffer would
+  cost ~75 KB of the tight RAM_D1).
+* **Length:** up to `CONV_MAX_TAPS` = 9728 taps (203 ms at 48 kHz). Longer
+  IRs (e.g. "500 ms" packs) are **cut**, and only then is the end faded out
+  with a half cosine (up to 10 ms, at most 1/8 of the IR) so the cut doesn't
+  click — a cab's character sits in the first 20–50 ms, beyond that it is
+  mostly room. Shorter IRs (e.g. 1024 / 2048 samples) are used as they are,
+  unfaded; the convolver only computes the partitions they have, so they
+  also cost less CPU (the measured 43 % / 54 % are with full-length IRs).
+  Sections may mix lengths freely.
+* **Level:** the IR is normalised to `sqrt(Σh²)` = `IR_LEVEL` (0.5,
+  white-noise gain −6 dB) so different IRs play at a similar level.
 
 Results (`irResult`): `IR_OK`, `IR_NO_FILE` (no folder / no usable WAV),
 `IR_BAD_FORMAT` (not RIFF/WAVE, unsupported format, silent), `IR_READ_ERROR`.

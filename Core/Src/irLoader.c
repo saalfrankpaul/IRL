@@ -9,8 +9,8 @@
 #include "fatfs.h"
 
 #define IR_LEVEL    0.5f      /* sqrt(sum h^2) after normalising: white-noise gain -6 dB */
-#define IR_FADE_MAX 480u      /* end fade: up to 10 ms, at most 1/8 of the IR */
-#define IR_SRC_MAX  19200u    /* source frames kept: 200 ms at 96 kHz */
+#define IR_FADE_MAX 480u      /* end fade of a cut IR: up to 10 ms, at most 1/8 of it */
+#define IR_SRC_MAX  19200u    /* source frames kept: 200 ms at 96 kHz, 100 ms at 192 kHz */
 
 static float src[IR_SRC_MAX];
 static uint8_t rdBuf[4096];
@@ -77,8 +77,8 @@ static float toFloat(const uint8_t *p, uint16_t tag, uint16_t bits)
 }
 
 /* Parse up to the data chunk; reads channel 0 into src[], as much as maxLen
- * taps at fs need. */
-static irResult readWav(uint32_t *frames, uint32_t *rate, uint32_t maxLen, float fs)
+ * taps at fs need (*frames). *avail = frames in the file. */
+static irResult readWav(uint32_t *frames, uint32_t *avail, uint32_t *rate, uint32_t maxLen, float fs)
 {
   uint8_t h[40];
   uint16_t tag = 0, ch = 0, bits = 0, align = 0;
@@ -118,6 +118,7 @@ static irResult readWav(uint32_t *frames, uint32_t *rate, uint32_t maxLen, float
   uint32_t want = (uint32_t)ceilf((float)maxLen * (float)*rate / fs) + 2u;
   if (want > IR_SRC_MAX) want = IR_SRC_MAX;
   if (want > *frames) want = *frames;
+  *avail = *frames;
   uint32_t perRead = sizeof rdBuf / align;
   uint32_t got = 0;
   while (got < want) {
@@ -132,24 +133,22 @@ static irResult readWav(uint32_t *frames, uint32_t *rate, uint32_t maxLen, float
 
 irResult irLoadSlot(uint8_t slot, float *ir, uint32_t maxLen, uint32_t *len, float fs)
 {
-  uint32_t frames = 0, rate = 0;
+  uint32_t frames = 0, avail = 0, rate = 0;
 
   *len = 0;
   if (!findWav(slot)) return IR_NO_FILE;
   if (f_open(&file, path, FA_READ) != FR_OK) return IR_READ_ERROR;
-  irResult r = readWav(&frames, &rate, maxLen, fs);
+  irResult r = readWav(&frames, &avail, &rate, maxLen, fs);
   f_close(&file);
   if (r != IR_OK) return r;
 
   /* To fs by linear interpolation (cab IRs carry little above 20 kHz). */
-  uint32_t n;
+  float step = (float)rate / fs;
+  uint32_t full = (float)rate == fs ? frames : (uint32_t)((float)(frames - 1u) / step) + 1u;
+  uint32_t n = full < maxLen ? full : maxLen;
   if ((float)rate == fs) {
-    n = frames < maxLen ? frames : maxLen;
     memcpy(ir, src, n * sizeof(float));
   } else {
-    float step = (float)rate / fs;
-    n = (uint32_t)((float)(frames - 1u) / step) + 1u;
-    if (n > maxLen) n = maxLen;
     for (uint32_t i = 0; i < n; i++) {
       float t = (float)i * step;
       uint32_t k = (uint32_t)t;
@@ -158,9 +157,13 @@ irResult irLoadSlot(uint8_t slot, float *ir, uint32_t maxLen, uint32_t *len, flo
     }
   }
 
-  uint32_t fade = n / 8u < IR_FADE_MAX ? n / 8u : IR_FADE_MAX;
-  for (uint32_t i = 0; i < fade; i++)
-    ir[n - fade + i] *= 0.5f * (1.0f + cosf(3.14159265f * (float)(i + 1u) / (float)fade));
+  /* Fade the end only if the IR was cut (longer than maxLen or the source
+   * buffer); an IR that fits stays as it is. */
+  if (avail > frames || full > n) {
+    uint32_t fade = n / 8u < IR_FADE_MAX ? n / 8u : IR_FADE_MAX;
+    for (uint32_t i = 0; i < fade; i++)
+      ir[n - fade + i] *= 0.5f * (1.0f + cosf(3.14159265f * (float)(i + 1u) / (float)fade));
+  }
 
   float e = 0.0f;
   for (uint32_t i = 0; i < n; i++) e += ir[i] * ir[i];
