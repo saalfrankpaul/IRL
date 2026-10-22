@@ -10,7 +10,8 @@ access and controls in the `main()` super-loop.
 
 **Status:** the audio path (48 kHz / 24-bit), SD card and the two-stage
 convolution with full-length IRs (up to 203 ms) are tested on the hardware:
-CPU load 10 % at 480 MHz, IR switches crossfade without a dip. The controls
+CPU at 240 MHz, load 26 % (45 % during an IR switch), ~150 mA supply current,
+IR switches crossfade without a dip. The controls
 are still an interim test UI (SW_1 / SW_2 step through the card slots); the
 planned three-section control logic is described under [Planned](#planned).
 
@@ -20,10 +21,10 @@ planned three-section control logic is described under [Planned](#planned).
 
 | | |
 |---|---|
-| MCU | STM32H750VBT6, Cortex-M7 @ 480 MHz, 128 KB flash, 1 MB RAM (D1 512 KB) |
+| MCU | STM32H750VBT6, Cortex-M7 run at **240 MHz** (VOS2), 128 KB flash, 1 MB RAM (D1 512 KB) |
 | Audio codec | Cirrus Logic CS4270, I2S2 full-duplex DMA, **48 kHz / 24-bit**, config over I2C4 (addr `0x48`), reset on PB14 |
 | Channels | left channel processed, right DAC muted (`REG_CONFIG_SETTINGS` in `codecSetup.c`) |
-| SD card | microSD socket (Amphenol GTF4P17131HR, legacy pins only) on SDMMC1, 4-bit, 21 MHz; card detect PC13 (pull-up, low = card) |
+| SD card | microSD socket (Amphenol GTF4P17131HR, legacy pins only) on SDMMC1, 4-bit, 24 MHz; card detect PC13 (pull-up, low = card) |
 | Controls | 9 pots on ADC1 (DMA2_Stream0, not used yet); latching footswitches SW_1 / SW_2 on PD1 / PD0 (to GND, external pull-ups) |
 | LED | RGB, **common anode** (low = on): red PE9, green PE10, blue PE11. At 3.3 V green and blue have little headroom, so "all on" looks reddish rather than white |
 | Caches | I-cache and D-cache **on**; the only DMA targets sit in an MPU non-cacheable region (see [Memory](#memory)) |
@@ -40,13 +41,21 @@ planned three-section control logic is described under [Planned](#planned).
 
 | Clock | Source | Rate |
 |---|---|---|
-| CPU | PLL1 (HSE 8 MHz) | 480 MHz |
-| SDMMC1 kernel | PLL2R | 84 MHz → card clock 84 / (2·ClockDiv 2) = 21 MHz |
-| ADC | PLL2P | 42 MHz |
+| CPU | PLL1 (HSE 8 MHz), N = 60, P = 2 | **240 MHz** (VCO 480 MHz) |
+| AXI / AHB, APB1–4 | HPRE ÷ 2, APB ÷ 2 | 120 MHz, 60 MHz |
+| SDMMC1 kernel | PLL2R (N = 24) | 96 MHz → card clock 96 / (2·ClockDiv 2) = 24 MHz (SD default speed ≤ 25 MHz) |
+| ADC | PLL2P | 48 MHz (÷ 4 in the ADC = 12 MHz) |
 | I2S2 (SPI123) | PLL3P, N = 86, P = 14 | 49.14 MHz → **47.991 kHz** (−0.01 %), MCK = 256·Fs |
 
 The codec runs entirely off MCK, so the 0.02 % offset from 48 kHz only scales
 the IR playback rate — inaudible. IRs are prepared for the nominal 48 kHz.
+
+**Why 240 MHz.** Voltage scale 2 allows up to 300 MHz CPU / 150 MHz AHB;
+flash runs with 2 wait states. Halving the clock from 480 MHz with the lower
+core voltage cut the supply current from ~270 mA to ~150 mA (less heat in the
+3.3 V LDO) and made the CPU-load whine (below) drop to the noise floor. PLL2
+(SD, ADC) and PLL3 (I2S) are independent of it; CubeMX recomputes the I2C4
+timing (`0x107075B0` at 60 MHz).
 
 ---
 
@@ -72,7 +81,8 @@ Debugger variables:
 |---|---|
 | `audioInPeak` | largest input level since startup, 1.0 = ADC full scale |
 | `audioCycles` / `audioCyclesMax` | CPU cycles of the last / longest audio block (DWT cycle counter) |
-| `audioLoadPct` | `audioCyclesMax` relative to the block period (320 k cycles at 480 MHz) |
+| `audioLoadPct` | `audioCyclesMax` relative to the block period (160 k cycles at 240 MHz) |
+| `convCyc*` | convolver profile, see [Convolution](#convolution) |
 | `irSlot`, `irStatus`, `irTaps` | slot playing, last load result (`irResult`, 0 = OK), its length |
 
 **I2S pin speed.** MCK (PC6) carries 12.3 MHz. At CubeMX's default *Low*
@@ -84,10 +94,11 @@ once per block, so the supply current swings at the 1.5 kHz block rate
 (47991 / 32) and couples into the analog path as a faint high whine — the same
 mechanism as Purgatory's 375 Hz line. The ferrite bead between the digital and
 analog supplies does not help at kHz. Sleeping in the main loop (`__WFI()`,
-`MAIN_LOOP_WFI 1`) saves ~50 mA (270 → 218 mA) but makes the swing larger and
-the whine louder; spinning (`MAIN_LOOP_WFI 0`, default) keeps the current even.
-With the two-stage convolution (small, evenly spread work) the whine is almost
-gone without WFI and a bit quieter with it. A hardware fix would be an analog
+`MAIN_LOOP_WFI 1`) saved ~50 mA at 480 MHz (270 → 218 mA) but makes the swing
+larger and the whine louder; spinning (`MAIN_LOOP_WFI 0`, default) keeps the
+current even. With the two-stage convolution (small, evenly spread work) at
+240 MHz / VOS2 the whine is at the noise floor without WFI and still
+noticeable with it. A hardware fix would be an analog
 supply with real kHz rejection (its own LDO or an RC filter), and keeping
 digital return currents out of the analog ground.
 
@@ -123,13 +134,42 @@ That is 512 samples after their input — exactly where stage 2's taps start,
 so the two stages join seamlessly and the load is nearly the same in every
 block.
 
-**Speed.** `macSpectra()` works in 8-float tiles with the running sums in
-registers across all partitions, writes one product per statement (otherwise
-GCC computes a temporary and adds it, instead of one fused multiply-add), and
-prefetches (`PLD`) the IR spectra that stream from AXI SRAM. `convolver.c` is
-built at `-O2` also in Debug (per-file option in `.cproject`). Result: 10 %
-CPU at 480 MHz, vs 52 % for the first single-stage version (300 × 32-sample
-partitions, memory-bound at ~17 cycles per complex multiply-add).
+**Speed.** `convolver.c` is built at `-O2` also in Debug (per-file option in
+`.cproject`).
+
+* `macSpectra()` works in 8-float tiles with the running sums in registers
+  across all partitions, and writes one product per statement (otherwise GCC
+  computes a temporary and adds it, instead of one fused multiply-add). It
+  prefetches (`PLD`) the IR spectra that stream from AXI SRAM.
+* The audio path copies with `arm_copy_f32` / `arm_fill_f32`: newlib-nano's
+  `memcpy` / `memset` (`--specs=nano.specs`) go byte by byte, ~3 cycles per
+  byte — that alone was ~12 k cycles in the block that copies the stage-2
+  output and input snapshot.
+* Block 0 does the 512-point FFT and block 7 the inverse (~20 k cycles each),
+  so they get no stage-2 partitions (`slotParts` = 0, 6, 6, 6, 6, 6, 6, 0) and
+  all blocks cost about the same.
+* The FFT tables (`fftTablesToDtcm()`) and each lane's stage-1 spectra
+  (`laneStart()`) are copied to DTCM. Measured, this made little difference —
+  the multiply-add loop is not memory-bound: ~15 cycles per complex
+  multiply-add both from DTCM and with the stage-2 spectra from AXI SRAM, a
+  pipeline effect not yet understood (~5 would be the ideal).
+
+Measured at 240 MHz (cycles, block = 160 k), steady state:
+
+| Part | Cycles |
+|---|---|
+| input FFTs (`convCycIn`) | ~3 k, 22 k in block 0 (with the 512-point FFT) |
+| stage 1 (`convCycS1`) | 9.6 k |
+| stage 2, per block (`convCycS2[]`) | 24.4 k for 6 partitions; 22 k for the inverse FFT |
+| whole `convProcess` (`convCycTotal[]`) | 32–37 k |
+| whole audio block incl. `main.c` conversion at -O0 (`audioCyclesMax`) | 42 k = **26 %** |
+| second lane during a switch (`convCycB`) | 33 k → **45 %** |
+
+The first single-stage version (300 × 32-sample partitions) needed 52 % at
+480 MHz. The `convCyc*` counters keep the longest time since the last reset;
+write 1 to `convProfReset` (and 0 to `audioCyclesMax`) in the debugger to
+start a new measurement. Remaining levers: the multiply-add loop (hand-written
+with `VLDM`, up to ~8 points) and the `main.c` conversion at -O2 (~3 points).
 
 **IR sets and switching.** `CONV_SETS` = 4 prepared IRs stay in RAM (77.8 KB
 each) plus `CONV_DRY`, a unit impulse (input unchanged). `convBuild()` (main
@@ -203,7 +243,7 @@ unbounded card-state loop — a card pulled in the middle of a read hangs.
 
 | Region | Contents |
 |---|---|
-| DTCM (0-wait, no DMA) — `.dtcm_bss` | convolver FDLs (4 KB + 72 KB), lanes, work buffers: ≈ 89 KB of 128 KB |
+| DTCM (0-wait, no DMA) — `.dtcm_bss` | convolver FDLs (4 KB + 72 KB), lanes (incl. stage-1 spectra copies), FFT tables, work buffers: ≈ 104 KB of 128 KB |
 | RAM_D1 `.dma_buffer` | `adcBuf` / `dacBuf` (I2S DMA), own 2 KB region made **non-cacheable by MPU region 1** |
 | RAM_D1 `.bss` | 4 IR spectrum sets (311 KB), `irBuf` (38 KB), loader source buffer (75 KB), FatFs; ≈ 437 KB, plus stack/heap 8.5 KB, of 512 KB |
 

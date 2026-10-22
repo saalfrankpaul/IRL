@@ -17,12 +17,21 @@
  * its first stage-2 block is done, then the two lanes crossfade over
  * XF_BLOCKS.
  *
+ * Memory: AXI SRAM and flash cost ~40 cycles per cache line here, and the
+ * stage-2 spectra streaming through the D-cache evict everything else. So the
+ * FFT tables are copied to DTCM, and each lane keeps a DTCM copy of its IR's
+ * stage-1 spectra (taken when the lane starts).
+ *
+ * The audio path copies with arm_copy_f32 / arm_fill_f32: newlib-nano's
+ * memcpy / memset work byte by byte (~3 cycles per byte, measured).
+ *
  * CMSIS rfft packing: [0] = DC, [1] = Nyquist (both real), then re/im pairs.
  * Built with -O2 (per-file option in .cproject).
  */
 #include "convolver.h"
 #include <string.h>
 #include "arm_math.h"
+#include "stm32h7xx.h"                                    /* DWT cycle counter (profiling) */
 
 #define CONV_DTCM __attribute__((section(".dtcm_bss")))   /* 0-wait, not zeroed by startup */
 #define XF_BLOCKS 16u                                     /* crossfade 16 x 32 samples = 10.7 ms */
@@ -41,11 +50,15 @@ typedef struct {
 typedef struct {
   volatile int32_t set;                                  /* -1 = idle */
   bool warm;                                             /* out2 holds a full stage-2 block */
+  float h1[CONV_P1][CONV_N1];                            /* copy of the set's stage-1 spectra */
   float acc2[CONV_N2];
   float out2[CONV_B2];
 } convLane;
 
-static arm_rfft_fast_instance_f32 fft1, fft2;
+static CONV_DTCM arm_rfft_fast_instance_f32 fft1, fft2;
+static CONV_DTCM float tw1r[CONV_N1], tw1c[CONV_N1];    /* FFT tables, copied from flash */
+static CONV_DTCM float tw2r[CONV_N2], tw2c[CONV_N2];
+static CONV_DTCM uint16_t br1[64], br2[448];
 static float scale1, scale2;                             /* inverse-FFT scaling, folded into H */
 
 static __attribute__((aligned(32))) irSpectra store[CONV_SETS];   /* cached AXI SRAM */
@@ -66,9 +79,25 @@ static uint32_t cur;                                     /* lane that is playing
 static volatile int32_t reqSet;
 static int32_t xf = -1;                                  /* crossfade block, -1 = none */
 
-/* Stage-2 partitions per audio block: FFT and IFFT blocks do fewer. */
-static const uint8_t slotParts[CONV_SLOTS] = { 3, 5, 5, 5, 5, 5, 5, 3 };
+/* Stage-2 partitions per audio block. Block 0 does the 512-point FFT and
+ * block 7 the inverse FFT (~20-25k cycles each, measured), so they get none. */
+static const uint8_t slotParts[CONV_SLOTS] = { 0, 6, 6, 6, 6, 6, 6, 0 };
 static uint8_t slotStart[CONV_SLOTS + 1];
+
+/* Profiling for the debugger: longest time in CPU cycles of each part, of the
+ * playing lane. Write 1 to convProfReset to clear them. */
+volatile uint8_t convProfReset;
+volatile uint32_t convCycIn;                             /* input spectra (64- and 512-point FFT) */
+volatile uint32_t convCycS1;                             /* stage 1: MAC + 64-point IFFT */
+volatile uint32_t convCycS2[CONV_SLOTS];                 /* stage-2 work, per slot (bc) */
+volatile uint32_t convCycB;                              /* second lane + crossfade (switch only) */
+volatile uint32_t convCycTotal[CONV_SLOTS];              /* all of convProcess, per slot */
+
+static inline void profMax(volatile uint32_t *m, uint32_t t0)
+{
+  uint32_t c = DWT->CYCCNT - t0;
+  if (c > *m) *m = c;
+}
 
 /* acc += sum_k x[k] * h[k] over packed spectra of n floats. Works in 8-float
  * tiles so the running sums stay in registers across all partitions; one
@@ -118,6 +147,27 @@ static uint32_t buildPart(float *h, const float *ir, uint32_t len, uint32_t b, u
   return parts;
 }
 
+/* Point an FFT instance at DTCM copies of its tables: real-stage twiddles (n
+ * floats), complex-FFT twiddles (2 x n/2 floats), bit-reversal table. */
+static void fftTablesToDtcm(arm_rfft_fast_instance_f32 *f, float *twr, float *twc, uint16_t *br, uint32_t brMax)
+{
+  uint32_t n = f->fftLenRFFT;
+  uint32_t nb = f->Sint.bitRevLength <= brMax ? f->Sint.bitRevLength : brMax;
+  memcpy(twr, f->pTwiddleRFFT, n * sizeof(float));
+  memcpy(twc, f->Sint.pTwiddle, n * sizeof(float));
+  memcpy(br, f->Sint.pBitRevTable, nb * sizeof(uint16_t));
+  f->pTwiddleRFFT = twr;
+  f->Sint.pTwiddle = twc;
+  f->Sint.pBitRevTable = br;
+}
+
+static void laneStart(convLane *L, int32_t set)
+{
+  L->warm = false;
+  arm_copy_f32(&sets[set].h1[0][0], &L->h1[0][0], sets[set].p1 * CONV_N1);
+  L->set = set;
+}
+
 static float roundTripScale(arm_rfft_fast_instance_f32 *f, uint32_t n)
 {
   memset(buildTmp, 0, n * sizeof(float));
@@ -131,6 +181,8 @@ void convInit(void)
 {
   arm_rfft_64_fast_init_f32(&fft1);
   arm_rfft_512_fast_init_f32(&fft2);
+  fftTablesToDtcm(&fft1, tw1r, tw1c, br1, sizeof br1 / sizeof br1[0]);
+  fftTablesToDtcm(&fft2, tw2r, tw2c, br2, sizeof br2 / sizeof br2[0]);
   scale1 = roundTripScale(&fft1, CONV_N1);
   scale2 = roundTripScale(&fft2, CONV_N2);
 
@@ -155,7 +207,7 @@ void convInit(void)
   memset(snap2, 0, sizeof snap2);
   memset(lanes, 0, sizeof lanes);
   head1 = head2 = bc = 0;
-  lanes[0].set = CONV_DRY;
+  laneStart(&lanes[0], CONV_DRY);
   lanes[0].warm = true;
   lanes[1].set = -1;
   cur = 0;
@@ -187,27 +239,30 @@ void convSelect(uint32_t set)
 
 /* One lane: stage-1 output + its stage-2 share for this block, then this
  * block's stage-2 work. */
-static void laneBlock(convLane *L, const float *const *xs1, float *y)
+static void laneBlock(convLane *L, const float *const *xs1, float *y, bool prof)
 {
   const irSet *st = &sets[L->set];
   const float *hs[CONV_P1];
+  uint32_t t0 = DWT->CYCCNT;
 
-  for (uint32_t p = 0; p < st->p1; p++) hs[p] = st->h1[p];
-  memset(acc1, 0, sizeof acc1);
+  for (uint32_t p = 0; p < st->p1; p++) hs[p] = L->h1[p];
+  arm_fill_f32(0.0f, acc1, CONV_N1);
   macSpectra(acc1, xs1, hs, st->p1, CONV_N1);
   arm_rfft_fast_f32(&fft1, acc1, work, 1);
   if (L->warm && st->p2 != 0) {
     const float *o = &L->out2[CONV_B1 * bc];
     for (uint32_t n = 0; n < CONV_B1; n++) y[n] = work[CONV_B1 + n] + o[n];
   } else {
-    memcpy(y, &work[CONV_B1], CONV_B1 * sizeof(float));
+    arm_copy_f32(&work[CONV_B1], y, CONV_B1);
   }
+  if (prof) profMax(&convCycS1, t0);
+  t0 = DWT->CYCCNT;
 
   if (st->p2 == 0) {
     L->warm = true;
     return;
   }
-  if (bc == 0) memset(L->acc2, 0, sizeof L->acc2);
+  if (bc == 0) arm_fill_f32(0.0f, L->acc2, CONV_N2);
   uint32_t q0 = slotStart[bc], q1 = slotStart[bc + 1];
   if (q1 > st->p2) q1 = st->p2;
   if (q0 < q1) {
@@ -223,35 +278,44 @@ static void laneBlock(convLane *L, const float *const *xs1, float *y)
   }
   if (bc == CONV_SLOTS - 1u) {
     arm_rfft_fast_f32(&fft2, L->acc2, work, 1);
-    memcpy(L->out2, &work[CONV_B2], sizeof L->out2);
+    arm_copy_f32(&work[CONV_B2], L->out2, CONV_B2);
     L->warm = true;
   }
+  if (prof) profMax(&convCycS2[bc], t0);
 }
 
 void convProcess(const float *in, float *out)
 {
   convLane *A = &lanes[cur], *Bn = &lanes[cur ^ 1u];
 
+  if (convProfReset) {
+    convCycIn = convCycS1 = convCycB = 0;
+    for (uint32_t i = 0; i < CONV_SLOTS; i++) convCycS2[i] = convCycTotal[i] = 0;
+    convProfReset = 0;
+  }
+  uint32_t tStart = DWT->CYCCNT;
+
   if (bc == 0 && Bn->set < 0) {                          /* a switch starts at a stage-2 boundary */
     int32_t r = reqSet;
     if (r != A->set) {
-      Bn->warm = false;
-      Bn->set = r;
+      laneStart(Bn, r);
       xf = -1;
     }
   }
 
   /* Input spectra (shared by both lanes) */
-  memcpy(in1, &in1[CONV_B1], CONV_B1 * sizeof(float));
-  memcpy(&in1[CONV_B1], in, CONV_B1 * sizeof(float));
-  memcpy(work, in1, CONV_N1 * sizeof(float));            /* the rfft destroys its input */
+  arm_copy_f32(&in1[CONV_B1], in1, CONV_B1);
+  arm_copy_f32(in, &in1[CONV_B1], CONV_B1);
+  arm_copy_f32(in1, work, CONV_N1);                      /* the rfft destroys its input */
   head1 = (head1 == 0 ? CONV_P1 : head1) - 1u;
   arm_rfft_fast_f32(&fft1, work, fdl1[head1], 0);
-  memcpy(&in2[CONV_B2 + CONV_B1 * bc], in, CONV_B1 * sizeof(float));
+  arm_copy_f32(in, &in2[CONV_B2 + CONV_B1 * bc], CONV_B1);
   if (bc == 0) {
     head2 = (head2 == 0 ? CONV_P2 : head2) - 1u;
     arm_rfft_fast_f32(&fft2, snap2, fdl2[head2], 0);
   }
+
+  profMax(&convCycIn, tStart);
 
   const float *xs1[CONV_P1];
   uint32_t s = head1;
@@ -261,9 +325,10 @@ void convProcess(const float *in, float *out)
   }
 
   float yB[CONV_B1];
-  laneBlock(A, xs1, out);
+  laneBlock(A, xs1, out, true);
+  uint32_t tB = DWT->CYCCNT;
   if (Bn->set >= 0) {
-    laneBlock(Bn, xs1, yB);
+    laneBlock(Bn, xs1, yB, false);
     if (xf < 0 && Bn->warm && bc == 0) xf = 0;
     if (xf >= 0) {
       const float step = 1.0f / (float)(XF_BLOCKS * CONV_B1);
@@ -278,11 +343,13 @@ void convProcess(const float *in, float *out)
         xf = -1;
       }
     }
+    profMax(&convCycB, tB);
   }
 
   if (bc == CONV_SLOTS - 1u) {
-    memcpy(snap2, in2, sizeof snap2);
-    memcpy(in2, &in2[CONV_B2], CONV_B2 * sizeof(float));
+    arm_copy_f32(in2, snap2, CONV_N2);
+    arm_copy_f32(&in2[CONV_B2], in2, CONV_B2);
   }
+  profMax(&convCycTotal[bc], tStart);
   if (++bc == CONV_SLOTS) bc = 0;
 }
