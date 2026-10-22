@@ -1,0 +1,7 @@
+# STM32CubeIDE build output
+/Debug/
+/Release/
+
+# IDE launch configs and per-workspace settings
+*.launch
+/.settings/
