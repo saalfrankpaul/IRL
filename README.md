@@ -370,6 +370,32 @@ load again (it may be a different card). Until then the sections play dry.
 
 ---
 
+## Open points
+
+None of these block use; they collect what is known but not done.
+
+* **Analog supply.** The CPU-load ripple at the block rate (now 3 kHz) passes
+  the ferrite bead between the digital and analog 3.3 V. A supply with real
+  kHz rejection (own LDO, or an RC filter if the headroom allows) and keeping
+  digital return currents out of the analog ground would remove the whine
+  for good — and help Purgatory the same way. Until then `MAIN_LOOP_WFI` stays 0.
+* **LDO heat.** New PCBs with larger copper areas are ordered; ~150 mA at
+  240 MHz.
+* **RGB LED.** With the common anode at 3.3 V green and blue have little
+  headroom, so there is no usable white (mute uses a colour cycle instead).
+  Lower resistors on green / blue, or PWM on red, would allow a real white.
+* **SD timeout.** `sd_diskio.c` waits without a usable timeout; a card pulled
+  in the middle of a read hangs the main loop (audio keeps running).
+* **CPU headroom** (43 % / 54 % now): the multiply-add loop runs at ~15
+  cycles per complex multiply-add where ~5 would be ideal, cause unknown
+  (pipeline, not memory) — a hand-written `VLDM` loop might give up to ~8
+  points; or the CPU clock up to 300 MHz (VOS2 limit) at a bit more current.
+* **SEL detent table** was measured on SEL_red only; blue and green behave
+  the same in use. Separate tables if a pot ever differs.
+* **Latency** below 1.2 ms would need an output phase offset against the
+  input DMA (~0.3 ms) or the codec at 96 kHz (~0.2 ms, doubles the load) —
+  not planned.
+
 ## Building
 
 STM32CubeIDE 1.19 (CubeMX 6.15), Debug configuration at `-Og` (like
