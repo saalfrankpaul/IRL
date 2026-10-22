@@ -164,14 +164,15 @@ Measured at 240 MHz (cycles, block = 160 k), steady state:
 | stage 1 (`convCycS1`) | 9.6 k |
 | stage 2, per block (`convCycS2[]`) | 24.4 k for 6 partitions; 22 k for the inverse FFT |
 | whole `convProcess` (`convCycTotal[]`) | 32–37 k |
-| whole audio block incl. `main.c` conversion at -O0 (`audioCyclesMax`) | 42 k = **26 %** (27 % with the tilt EQ) |
+| whole audio block incl. `main.c` conversion, Debug at -O0 (`audioCyclesMax`) | 42 k = **26 %** (27 % with the tilt EQ) |
 | second lane during a switch (`convCycB`) | 33 k → **45 %** |
 
 The first single-stage version (300 × 32-sample partitions) needed 52 % at
 480 MHz. The `convCyc*` counters keep the longest time since the last reset;
 write 1 to `convProfReset` (and 0 to `audioCyclesMax`) in the debugger to
 start a new measurement. Remaining levers: the multiply-add loop (hand-written
-with `VLDM`, up to ~8 points) and the `main.c` conversion at -O2 (~3 points).
+with `VLDM`, up to ~8 points). The Debug build now uses -Og, which also
+speeds up the `main.c` part (conversion, tilt, gain).
 
 **IR sets and switching.** `CONV_SETS` = 4 prepared IRs stay in RAM (77.8 KB
 each) plus `CONV_DRY`, a unit impulse (input unchanged). `convBuild()` (main
@@ -267,8 +268,13 @@ with three pots. All of it is in `main.c` (USER CODE).
 
 12-bit, scan of 9 ranks triggered by TIM3 TRGO (400 Hz at the 120 MHz timer
 clock), circular DMA (Half Word) into `potBuf` in the non-cacheable
-`.dma_buffer`; offset calibration before the start. `HAL_ADC_ConvCpltCallback`
-smooths each pot with a one-pole (`POT_SMOOTH`, ~25 ms) into `potVal[]`, 0…1.
+`.dma_buffer`; offset calibration before the start. Hardware oversampling ×8
+with a right shift of 3 (result still 0…4095), triggered mode "single
+trigger for all oversampled conversions" — otherwise every oversampled
+conversion would wait for its own TIM3 trigger. A scan takes ~0.9 ms of the
+2.5 ms period. The DMA2_Stream0 interrupt runs at priority 6 (audio DMA 0,
+SDMMC 5). `HAL_ADC_ConvCpltCallback` smooths each pot with a one-pole
+(`POT_SMOOTH`, ~25 ms) into `potVal[]`, 0…1.
 
 | Rank (index) | Pot | Pin / channel |
 |---|---|---|
@@ -353,8 +359,10 @@ load again (it may be a different card). Until then the sections play dry.
 
 ## Building
 
-STM32CubeIDE 1.19 (CubeMX 6.15), Debug configuration (`-O0`, `convolver.c`
-`-O2`). Code outside USER CODE sections is regenerated from `IRL.ioc`.
+STM32CubeIDE 1.19 (CubeMX 6.15), Debug configuration at `-Og` (like
+Purgatory), `convolver.c` at `-O2` (per-file option). Flash: 65 KB of 128 KB
+(98 KB at -O0, 56 KB at -Os). Code outside USER CODE sections is regenerated
+from `IRL.ioc`.
 
 CMSIS-DSP: headers in `Drivers/CMSIS/DSP/Include`, the prebuilt
 `Drivers/CMSIS/Lib/GCC/libarm_cortexM7lfsp_math.a` (from Purgatory); include
