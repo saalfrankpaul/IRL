@@ -63,8 +63,8 @@
 #define POT_TILT(sec)  (4u + 2u * (sec))
 #define POT_SMOOTH     0.1f                    /* one-pole per ADC scan (TIM3, 400 Hz): ~25 ms */
 
-#define SEL_DETENTS    11u                     /* slots 01..10, then bypass */
-#define SEL_BYPASS     (SEL_DETENTS - 1u)
+#define SEL_DETENTS    11u                     /* bypass, then slots 01..10 */
+#define SEL_BYPASS     0u                      /* first detent (fully counter-clockwise) */
 #define SEL_NONE       0xFFu
 #define SEL_HYST       0.25f                   /* hold a detent until 1/4 of the gap past the midpoint */
 #define SEL_SETTLE_MS  150u                    /* a detent must hold this long before it loads */
@@ -117,7 +117,7 @@ volatile uint32_t audioCyclesMax;      /* ... of the longest one */
 volatile uint32_t audioLoadPct;        /* audioCyclesMax relative to the block period */
 
 typedef struct {
-  uint8_t sel;                         /* detent applied: 0..9 = slot 01..10, SEL_BYPASS; SEL_NONE = none yet */
+  uint8_t sel;                         /* detent applied: SEL_BYPASS (0), 1..10 = slot 01..10; SEL_NONE = none yet */
   uint8_t cand;                        /* detent the pot is on */
   uint32_t candSince;
   uint32_t set;                        /* convolver set with this section's IR, CONV_DRY = dry */
@@ -275,7 +275,7 @@ static uint8_t selDetent(float v, uint8_t cur)
       float gap = selCenter[cur] - selCenter[cur - 1u];
       lo = selCenter[cur] - (0.5f + SEL_HYST) * gap;
     }
-    if (cur < SEL_BYPASS) {
+    if (cur < SEL_DETENTS - 1u) {
       float gap = selCenter[cur + 1u] - selCenter[cur];
       hi = selCenter[cur] + (0.5f + SEL_HYST) * gap;
     }
@@ -317,7 +317,7 @@ static bool sectionLoad(uint32_t s, uint8_t d)
     }
   }
   uint32_t len = 0;
-  irStatus = irLoadSlot((uint8_t)(d + 1u), irBuf, CONV_MAX_TAPS, &len, IR_FS);
+  irStatus = irLoadSlot(d, irBuf, CONV_MAX_TAPS, &len, IR_FS);
   if (irStatus != IR_OK) return false;
   int32_t t;
   uint32_t t0 = HAL_GetTick();
