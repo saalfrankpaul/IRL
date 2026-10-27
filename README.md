@@ -206,7 +206,7 @@ back with the lanes swapped — the other inverse-FFT block).
 `irLoader.c`, in the main loop (polled SD reads; the audio ISR preempts it).
 
 * **File:** the first `.wav` in folder `01` … `10` (directory order; the
-  folder is the section's SEL detent). Skipped:
+  folder number is the section's SEL detent, detent 0 = bypass). Skipped:
   directories, hidden/system files and names starting with `.` — macOS
   writes `._*.wav` AppleDouble files (4 KB metadata, not audio).
 * **Formats:** RIFF/WAVE, PCM 16/24/32-bit or 32-bit float, also
@@ -311,12 +311,14 @@ SDMMC 5). `HAL_ADC_ConvCpltCallback` smooths each pot with a one-pole
   smooths the output gain per sample (`GAIN_SMOOTH`, ~10 ms), which also
   fades mute and section changes.
 * **TILT** — tilt EQ after the convolution, before VOL (see below).
-* **SEL** — pot with 11 detents: detents 1 … 10 = card folders `01` … `10`,
-  the 11th (fully clockwise) = bypass (`CONV_DRY`, dry signal). The detents
-  are not evenly spaced — measured on SEL_red (`selCenter[]`):
+* **SEL** — pot with 11 detents: the first (fully counter-clockwise) =
+  bypass (`SEL_BYPASS`, `CONV_DRY`, dry signal), then card folders `01` …
+  `10` up to fully clockwise. The detents are not evenly spaced — measured on
+  SEL_red (`selCenter[]`):
 
-  | Detent | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 |
+  | Detent (`selDetent()`) | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
   |---|---|---|---|---|---|---|---|---|---|---|---|
+  | Loads | bypass | `01` | `02` | `03` | `04` | `05` | `06` | `07` | `08` | `09` | `10` |
   | `potVal` | 0.000 | 0.036 | 0.145 | 0.252 | 0.370 | 0.501 | 0.632 | 0.749 | 0.856 | 0.962 | 1.000 |
 
   The two detents at each end are only ~0.04 apart, so linear thresholds
