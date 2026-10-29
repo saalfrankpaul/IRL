@@ -484,12 +484,12 @@ int main(void)
       }
     }
 
-    /* Footswitches: none = red, SW_1 = blue, SW_2 = green, both = mute */
+    /* Footswitches: SW_1 = blue, SW_2 = red, both = green, none = mute */
     uint8_t fs = footswitches(now);
-    muted = fs == 3u;
-    if (fs == 0u) activeSec = SEC_RED;
-    else if (fs == 1u) activeSec = SEC_BLUE;
-    else if (fs == 2u) activeSec = SEC_GREEN;
+    muted = fs == 0u;
+    if (fs == 1u) activeSec = SEC_BLUE;
+    else if (fs == 2u) activeSec = SEC_RED;
+    else if (fs == 3u) activeSec = SEC_GREEN;
 
     /* SEL pots: a detent that held SEL_SETTLE_MS loads; the active section first. */
     for (uint32_t k = 0; k < SECTIONS; k++) {
