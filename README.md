@@ -349,10 +349,19 @@ off — only VOL applies to the dry signal.
 
 ### Footswitches
 
-Latching, to GND (`footswitches()`, 20 ms debounce): none closed → red,
-SW_1 → blue, SW_2 → green, both → mute. Changing from blue to green passes
-through red or mute between the two stomps — accepted. A section change
-crossfades the IRs (`convSelect()`) and ramps to the section's VOL.
+Latching, to GND (`footswitches()`, 20 ms debounce):
+
+| SW_1 | SW_2 | Section |
+|---|---|---|
+| closed | open | blue |
+| open | closed | red |
+| closed | closed | green |
+| open | open | mute |
+
+A change that needs both switches (blue ↔ red, green ↔ mute) passes through
+one of the other two states between the two stomps — accepted. A section
+change crossfades the IRs (`convSelect()`) and ramps to the section's VOL;
+mute ramps to 0.
 
 ### IR sets
 
