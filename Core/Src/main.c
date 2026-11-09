@@ -514,11 +514,13 @@ int main(void)
     tiltTargetDb = sec[activeSec].set == CONV_DRY ? 0.0f : tiltFromPot(potVal[POT_TILT(activeSec)]);
 
     /* LED: the active section's colour; mute cycles red -> blue -> green;
-     * no card -> that blinks; a failed slot flickers in its section's colour. */
+     * no card -> that blinks (when muted: next colour each blink, switched
+     * while dark); a failed slot flickers in its section's colour. */
     if ((int32_t)(errUntil - now) > 0) {
       ledSection(errSec, (now / ERR_BLINK_MS) & 1u);
     } else {
-      uint32_t colour = muted ? (now / LED_CYCLE_MS) % SECTIONS : activeSec;
+      uint32_t step = cardMounted ? LED_CYCLE_MS : 2u * LED_BLINK_MS;
+      uint32_t colour = muted ? (now / step) % SECTIONS : activeSec;
       ledSection(colour, cardMounted || ((now / LED_BLINK_MS) & 1u));
     }
 
