@@ -77,6 +77,10 @@ void Error_Handler(void);
 #define VOL_green_GPIO_Port GPIOC
 #define TILT_green_Pin GPIO_PIN_0
 #define TILT_green_GPIO_Port GPIOB
+#define SW_2_Pin GPIO_PIN_2
+#define SW_2_GPIO_Port GPIOB
+#define SW_1_Pin GPIO_PIN_7
+#define SW_1_GPIO_Port GPIOE
 #define LED_red_Pin GPIO_PIN_9
 #define LED_red_GPIO_Port GPIOE
 #define LED_green_Pin GPIO_PIN_10
@@ -95,10 +99,6 @@ void Error_Handler(void);
 #define SD_D3_GPIO_Port GPIOC
 #define SD_CK_Pin GPIO_PIN_12
 #define SD_CK_GPIO_Port GPIOC
-#define SW_2_Pin GPIO_PIN_0
-#define SW_2_GPIO_Port GPIOD
-#define SW_1_Pin GPIO_PIN_1
-#define SW_1_GPIO_Port GPIOD
 #define SD_CMD_Pin GPIO_PIN_2
 #define SD_CMD_GPIO_Port GPIOD
 

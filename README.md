@@ -26,7 +26,7 @@ an IR switch (27 % / 45 % with the earlier 32-sample blocks).
 | Audio codec | Cirrus Logic CS4270, I2S2 full-duplex DMA, **48 kHz / 24-bit**, config over I2C4 (addr `0x48`), reset on PB14 |
 | Channels | left channel processed, right DAC muted (`REG_CONFIG_SETTINGS` in `codecSetup.c`) |
 | SD card | microSD socket (Amphenol GTF4P17131HR, legacy pins only) on SDMMC1, 4-bit, 24 MHz; card detect PC13 (pull-up, low = card) |
-| Controls | 9 pots on ADC1 (see [Controls](#controls)); latching footswitches SW_1 / SW_2 on PD1 / PD0 (to GND, external pull-ups) |
+| Controls | 9 pots on ADC1 (see [Controls](#controls)); latching footswitches SW_1 / SW_2 on PE7 / PB2 (to GND, external pull-ups) |
 | LED | RGB, **common anode** (low = on): red PE9, green PE10, blue PE11. At 3.3 V green and blue have little headroom, so "all on" looks reddish rather than white — the firmware never shows white |
 | Caches | I-cache and D-cache **on**; the only DMA targets sit in an MPU non-cacheable region (see [Memory](#memory)) |
 
@@ -314,7 +314,10 @@ SDMMC 5). `HAL_ADC_ConvCpltCallback` smooths each pot with a one-pole
 * **SEL** — pot with 11 detents: the first (fully counter-clockwise) =
   bypass (`SEL_BYPASS`, `CONV_DRY`, dry signal), then card folders `01` …
   `10` up to fully clockwise. The detents are not evenly spaced — measured on
-  SEL_red (`selCenter[]`):
+  SEL_red (`selCenter[]`). On the 2026-11-01 PCB the SEL pots' outer pins
+  are swapped; `SEL_REVERSED` 1 reads them as `1 - v` in
+  `HAL_ADC_ConvCpltCallback`, so the direction stays the same (0 for the
+  older board). The table is nearly symmetric, so it fits either way:
 
   | Detent (`selDetent()`) | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 |
   |---|---|---|---|---|---|---|---|---|---|---|---|

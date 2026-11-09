@@ -62,6 +62,7 @@
 #define POT_VOL(sec)   (3u + 2u * (sec))
 #define POT_TILT(sec)  (4u + 2u * (sec))
 #define POT_SMOOTH     0.1f                    /* one-pole per ADC scan (TIM3, 400 Hz): ~25 ms */
+#define SEL_REVERSED   1                       /* PCB 2026-11-01: SEL pots' outer pins swapped */
 
 #define SEL_DETENTS    11u                     /* bypass, then slots 01..10 */
 #define SEL_BYPASS     0u                      /* first detent (fully counter-clockwise) */
@@ -239,6 +240,9 @@ void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
   if (hadc->Instance != ADC1) return;
   for (uint32_t i = 0; i < POTS; i++) {
     float v = (float)potBuf[i] * (1.0f / 4095.0f);
+#if SEL_REVERSED
+    if (i < SECTIONS) v = 1.0f - v;    /* POT_SEL(sec) == sec */
+#endif
     potVal[i] += POT_SMOOTH * (v - potVal[i]);
   }
 }
@@ -991,6 +995,18 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_PULLUP;
   HAL_GPIO_Init(SD_CD_GPIO_Port, &GPIO_InitStruct);
 
+  /*Configure GPIO pin : SW_2_Pin */
+  GPIO_InitStruct.Pin = SW_2_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(SW_2_GPIO_Port, &GPIO_InitStruct);
+
+  /*Configure GPIO pin : SW_1_Pin */
+  GPIO_InitStruct.Pin = SW_1_Pin;
+  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+  GPIO_InitStruct.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(SW_1_GPIO_Port, &GPIO_InitStruct);
+
   /*Configure GPIO pins : LED_red_Pin LED_green_Pin LED_blue_Pin */
   GPIO_InitStruct.Pin = LED_red_Pin|LED_green_Pin|LED_blue_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
@@ -1004,12 +1020,6 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Pull = GPIO_NOPULL;
   GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
   HAL_GPIO_Init(Codec_RST_GPIO_Port, &GPIO_InitStruct);
-
-  /*Configure GPIO pins : SW_2_Pin SW_1_Pin */
-  GPIO_InitStruct.Pin = SW_2_Pin|SW_1_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(GPIOD, &GPIO_InitStruct);
 
   /* USER CODE BEGIN MX_GPIO_Init_2 */
 
