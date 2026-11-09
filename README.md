@@ -383,7 +383,7 @@ load again (it may be a different card). Until then the sections play dry.
 |---|---|
 | colour of the active section | normal |
 | … blinking (2 Hz) | no card / card not readable |
-| red → blue → green cycling | muted (blinking too without a card) |
+| red → blue → green cycling | muted (without a card: one colour per blink) |
 | a section's colour flickering for 0.6 s | its slot has no usable WAV |
 | red blinking fast, nothing else | codec / audio start failed — `codecStatus` = 1 I2C error, 2 wrong chip ID, 3–8 register write failed |
 
