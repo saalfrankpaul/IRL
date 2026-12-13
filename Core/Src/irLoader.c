@@ -114,6 +114,7 @@ static irResult readWav(uint32_t *frames, uint32_t *avail, uint32_t *rate, uint3
   bool flt = tag == 3 && bits == 32;
   if (!(pcm || flt) || ch == 0 || align != ch * (bits / 8u) || *rate < 8000u || *rate > 192000u)
     return IR_BAD_FORMAT;
+  if (align > sizeof rdBuf) return IR_BAD_FORMAT;         /* a frame must fit the read buffer (perRead >= 1) */
 
   uint32_t want = (uint32_t)ceilf((float)maxLen * (float)*rate / fs) + 2u;
   if (want > IR_SRC_MAX) want = IR_SRC_MAX;
@@ -167,7 +168,7 @@ irResult irLoadSlot(uint8_t slot, float *ir, uint32_t maxLen, uint32_t *len, flo
 
   float e = 0.0f;
   for (uint32_t i = 0; i < n; i++) e += ir[i] * ir[i];
-  if (e < 1e-12f) return IR_BAD_FORMAT;
+  if (!isfinite(e) || e < 1e-12f) return IR_BAD_FORMAT;  /* NaN / Inf in a float WAV, or silent */
   float g = IR_LEVEL / sqrtf(e);
   for (uint32_t i = 0; i < n; i++) ir[i] *= g;
 

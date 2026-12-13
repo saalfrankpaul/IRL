@@ -228,7 +228,9 @@ back with the lanes swapped — the other inverse-FFT block).
   white-noise gain −6 dB) so different IRs play at a similar level.
 
 Results (`irResult`): `IR_OK`, `IR_NO_FILE` (no folder / no usable WAV),
-`IR_BAD_FORMAT` (not RIFF/WAVE, unsupported format, silent), `IR_READ_ERROR`.
+`IR_BAD_FORMAT` (not RIFF/WAVE, unsupported format, silent, NaN / Inf in a
+float WAV, or so many channels that one frame exceeds the 4096-byte read
+buffer), `IR_READ_ERROR`.
 
 ### Card layout
 

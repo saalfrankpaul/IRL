@@ -12,7 +12,7 @@
 typedef enum {
   IR_OK = 0,
   IR_NO_FILE,        /* folder missing or no usable .wav in it */
-  IR_BAD_FORMAT,     /* not RIFF/WAVE, unsupported sample format, or silent */
+  IR_BAD_FORMAT,     /* not RIFF/WAVE, unsupported sample format, NaN / Inf, or silent */
   IR_READ_ERROR,
 } irResult;
 
