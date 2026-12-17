@@ -354,14 +354,19 @@ off — only VOL applies to the dry signal.
 
 ### Footswitches
 
-Latching, to GND (`footswitches()`, 20 ms debounce):
+Latching, to GND (`footswitches()`, 20 ms debounce), on the Ext SW jack: SW_1 = tip,
+SW_2 = ring:
 
 | SW_1 | SW_2 | Section |
 |---|---|---|
+| open | open | green (also with nothing plugged in) |
 | closed | open | blue |
 | open | closed | red |
-| closed | closed | green |
-| open | open | mute |
+| closed | closed | mute |
+
+With both lines open the pedal plays the green section, so it works without a
+remote. (Until December 2026 both open was mute and both closed green; Switcher
+presets that send either state now get the other one.)
 
 A change that needs both switches (blue ↔ red, green ↔ mute) passes through
 one of the other two states between the two stomps — accepted. A section

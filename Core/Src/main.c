@@ -488,12 +488,13 @@ int main(void)
       }
     }
 
-    /* Footswitches: SW_1 = blue, SW_2 = red, both = green, none = mute */
+    /* Footswitches / Ext SW: SW_1 = blue, SW_2 = red, none = green (so the pedal plays
+     * with nothing plugged in), both = mute */
     uint8_t fs = footswitches(now);
-    muted = fs == 0u;
+    muted = fs == 3u;
     if (fs == 1u) activeSec = SEC_BLUE;
     else if (fs == 2u) activeSec = SEC_RED;
-    else if (fs == 3u) activeSec = SEC_GREEN;
+    else if (fs == 0u) activeSec = SEC_GREEN;
 
     /* SEL pots: a detent that held SEL_SETTLE_MS loads; the active section first. */
     for (uint32_t k = 0; k < SECTIONS; k++) {
